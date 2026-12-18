@@ -29,7 +29,12 @@ pub enum ApiError {
     /// The server refused the token: HTTP 401 or 403. From fetch_vms both mean "refresh first";
     /// from refresh, 401 means the pair is revoked and 403 is not proof of that (vm_api.c).
     Refused(u16),
-    /// Anything else (network, TLS, other statuses, a body that can't be read).
+    /// Failed before the server could use the request: no connection, the request not sent whole,
+    /// or (from refresh) a 4xx or 503, which the token service sends for "not used, try again"
+    /// (vm_api.c's request_unused).
+    Unused(String),
+    /// Anything else (no answer, other statuses, a body that can't be read). From refresh: the
+    /// server may have rotated the pair, so the refresh token sent may now be one behind.
     Failed(String),
 }
 
@@ -37,7 +42,7 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ApiError::Refused(status) => write!(f, "HTTP {status}: token refused"),
-            ApiError::Failed(text) => f.write_str(text),
+            ApiError::Unused(text) | ApiError::Failed(text) => f.write_str(text),
         }
     }
 }
@@ -116,7 +121,7 @@ pub async fn refresh<S: Read + Write>(
     // The raw token is what follows the last ':' (make_refresh_bearer).
     let raw = refresh_token.rsplit(':').next().unwrap_or("");
     if raw.is_empty() || raw.contains(['\r', '\n']) {
-        return Err("bad refresh token".into());
+        return Err(ApiError::Unused("bad refresh token".into()));
     }
     let mut auth = format!("Bearer hatch_refresh:{raw}");
     let mut body = serde_json::json!({ "device_id": node_id });
@@ -132,7 +137,9 @@ pub async fn refresh<S: Read + Write>(
     let mut response = response?;
     let result = match response.status {
         401 | 403 => Err(ApiError::Refused(response.status)),
+        // A 2xx is a rotation done: one whose pair can't be read is a pair lost.
         200..=299 => parse_tokens(&response.body, response.date),
+        status @ (400..=499 | 503) => Err(ApiError::Unused(format!("refresh: HTTP {status}"))),
         status => Err(ApiError::Failed(format!("refresh: HTTP {status}"))),
     };
     response.body.fill(0); // holds the new pair
@@ -169,7 +176,8 @@ async fn exchange<S: Read + Write>(
     }
     let sent = stream.write_all(request.as_bytes()).await;
     unsafe { request.as_bytes_mut().fill(0) }; // holds a token
-    sent.map_err(|e| format!("send: {e:?}"))?;
+    // Not flushed yet: the request is still in the TLS buffer, so the server has none of it.
+    sent.map_err(|e| ApiError::Unused(format!("send: {e:?}")))?;
     stream.flush().await.map_err(|e| format!("send: {e:?}"))?;
 
     // Read to the end (Connection: close); an abrupt close after a full body is fine.

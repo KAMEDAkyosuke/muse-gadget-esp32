@@ -128,8 +128,8 @@ The two versions differ in when they refresh, because they assume different life
 | Access token lifetime assumed | About 4 hours | 365 days, "the API service advertises" (`Kconfig.projbuild`) |
 | Refresh ahead of time | 3 hours after the pair was saved (OS clock) | Every 30 days of uptime, as a safety net |
 | Refresh when fetch_vms refuses | On 401 | On 401 or 403 |
-| Refresh tries | One, 15 s | Up to 4, with backoff |
-| After a refresh with no usable answer | Doesn't send that refresh token again for 300 s | Keeps the pair and backs off |
+| Refresh tries | One, 15 s | One. Sent again (up to 4 tries, with backoff) only when the server certainly didn't use it: not sent whole, 408, 429 or 503 (`vm_api.c`, `once`). `fetch_vms` itself gets up to 4 tries |
+| After a refresh with no usable answer | Doesn't send that refresh token again for 300 s | Keeps the pair; the next refresh waits out a backoff, so that a second lost answer doesn't leave the stored refresh token two behind (`app.c`) |
 
 Neither checks the lifetime it assumes, and the SDK's own comments disagree: one (`app.c`) says the 365 days belong to the refresh token and `expires_in` (14400 s) to the access token. In a test on 2026-12-18 a refresh returned `expires_in` 86400 (24 hours). The tokens are opaque (not JWTs), so they don't tell. How long a gadget can go unused before it has to pair again depends on the refresh token's lifetime, which is not known for sure.
 
@@ -138,8 +138,11 @@ This firmware follows the ESP32 version:
 - It refreshes only when `fetch_vms` refuses the access token with **401 or 403**, then retries `fetch_vms` once. A second refusal is reported as an error. It works whatever the access token's real lifetime is; only how often a refresh happens changes.
 - The ESP32 sends the new pair to the Mac at once (`@MG TOKENS`), before it uses it. `tools/esp32_chat.sh` writes the pair into the `--pairing` file: it writes a copy with the same mode, then renames it over the original. If the save fails, the script stops. The file then still holds the previous refresh token, which the server accepts once more.
 - The pairing record also gets `access_expires_at`: the server's `Date` header plus `expires_in`, in unix seconds. The board has no clock, so the ESP32 computes this from the server's time, as the SDK does. It is only a note: nothing refreshes on it.
-- If the refresh itself gets **401**, the tokens are revoked: pair again. On **403**, or when the server doesn't answer, the pair is kept and you can try again later.
-- Not ported: the 30-day uptime refresh (this firmware never runs that long), retries with backoff, holding back a refresh token whose rotation went unanswered, and the `sdk_token` that the refresh body carries when one is configured.
+- If the refresh itself gets **401**, the tokens are revoked: pair again. On **403** the pair is kept and you can try again later.
+- The refresh is sorted as the SDK sorts it (`request_unused`). Not sent whole, or answered 4xx or 503: the server didn't use it, and the pair stays as it is (`@MG REFRESH_KEPT`). No answer, a 2xx whose pair can't be read, another 5xx, 60 s without an answer, or a Wi-Fi drop: the server may have rotated the pair without the Mac getting it. The pairing record then holds the refresh token one behind, which the server accepts once more. A second lost answer would leave it two behind, and the gadget would have to pair again.
+- So a refresh token whose rotation went unanswered is held back, as the SDK's ESP32 firmware does. The ESP32 doesn't send it again until it is reset. Before the refresh, the ESP32 sends `@MG REFRESHING`, and the script notes it in the pairing record (`refresh_unanswered_at`, `refresh_unanswered_count`). `@MG TOKENS` or `@MG REFRESH_KEPT` clears the note. While the note is there, the script keeps the refresh token on the Mac for a while: 60 s, doubled for each lost answer in a row, up to 30 minutes (the SDK's `VM_AUTH_REFRESH_RETRY_INTERVAL_US` and `VM_AUTH_REFRESH_MAX_INTERVAL_US`, without jitter). A refused access token is final until then.
+- The VM lookup and the refresh are outside the chat's 120 s limit: `fetch_vms` gets 30 s and the refresh 60 s, so the chat's limit never cuts a refresh short.
+- Not ported: the 30-day uptime refresh (this firmware never runs that long), sending the refresh again at once after a 408, 429 or 503, and the `sdk_token` that the refresh body carries when one is configured.
 
 Tested on 2026-12-18: with a broken access token, `fetch_vms` answered 401, the refresh succeeded, the new pair was saved to the pairing record, and the chat went through with it.
 
@@ -147,13 +150,15 @@ Tested on 2026-12-18: with a broken access token, `fetch_vms` answered 401, the 
 
 | Direction | Line | Meaning |
 |---|---|---|
-| Mac → ESP32 | `@MG PING` | Answered with `@MG PONG 4` |
+| Mac → ESP32 | `@MG PING` | Answered with `@MG PONG 5` |
 | | `@MG WIFI <ssid b64> <password b64>` | Join Wi-Fi → `@MG WIFI_OK <ip>` |
 | | `@MG TOKEN <access token b64> <node id> [<api url> [<noise host>]]` | The pairing's access token (RAM only) → `@MG TOKEN_OK <node id>`. `-` means the default. |
 | | `@MG REFRESH <refresh token b64 \| ->` | After `TOKEN`: the pairing's refresh token (RAM only); `-` clears it → `@MG REFRESH_OK <0\|1>` |
 | | `@MG CHAT <message b64>` | `fetch_vms` (refreshing if refused), connect, register, post → `@MG VM <vm id>`, `@MG REGISTERED <node id>`, `@MG RESULT <status> <body b64>` |
-| ESP32 → Mac | `@MG TOKENS <access b64> <refresh b64> <access_expires_at>` | The pair was rotated: save it now. `0` means the expiry is unknown. |
-| | `@MG HELLO 4` / `@MG ERR <text>` | Booted / error |
+| ESP32 → Mac | `@MG REFRESHING` | A refresh is about to be sent. Until `TOKENS` or `REFRESH_KEPT`, the server may rotate the pair without the Mac getting it. |
+| | `@MG TOKENS <access b64> <refresh b64> <access_expires_at>` | The pair was rotated: save it now. `0` means the expiry is unknown. |
+| | `@MG REFRESH_KEPT <status>` | The refresh was refused, or never reached the server: the saved pair is as it was. `0` means no status. |
+| | `@MG HELLO 5` / `@MG ERR <text>` | Booted / error |
 
 ### link.register
 

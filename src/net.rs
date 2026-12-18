@@ -94,16 +94,19 @@ pub fn tls_config(name: &core::ffi::CStr) -> Result<SessionConfig<'_>, String> {
     }))
 }
 
-/// Opens a TLS session to `$host`:443 as `$session` and runs `$body` with it.
+/// Opens a TLS session to `$host`:443 as `$session` and runs `$body` with it. A failure to open
+/// it is `ApiError::Unused`: nothing has been sent yet.
 macro_rules! with_api_session {
     ($stack:expr, $tls:expr, $host:expr, |$session:ident| $body:expr) => {{
+        use vm::ApiError::Unused;
         let mut rx_buf = alloc::vec![0u8; 8192];
         let mut tx_buf = alloc::vec![0u8; 2048];
-        let mut socket = tcp_connect($stack, $host, &mut rx_buf, &mut tx_buf).await?;
-        let name = alloc::ffi::CString::new($host).map_err(|_| "bad host")?;
-        let config = tls_config(&name)?;
-        let mut $session = Session::new($tls.reference(), &mut socket, &config).map_err(|e| format!("TLS: {e:?}"))?;
-        $session.connect().await.map_err(|e| format!("TLS handshake with {}: {e:?}", $host))?;
+        let mut socket = tcp_connect($stack, $host, &mut rx_buf, &mut tx_buf).await.map_err(Unused)?;
+        let name = alloc::ffi::CString::new($host).map_err(|_| Unused("bad host".into()))?;
+        let config = tls_config(&name).map_err(Unused)?;
+        let mut $session =
+            Session::new($tls.reference(), &mut socket, &config).map_err(|e| Unused(format!("TLS: {e:?}")))?;
+        $session.connect().await.map_err(|e| Unused(format!("TLS handshake with {}: {e:?}", $host)))?;
         let result = $body;
         let _ = $session.close().await;
         result

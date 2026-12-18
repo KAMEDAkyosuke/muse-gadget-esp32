@@ -21,8 +21,12 @@
 //!     @MG REFRESH <refresh token b64 | ->   after TOKEN; `-` clears it  -> @MG REFRESH_OK <0|1>
 //!     @MG CHAT <message b64>    -> @MG VM <vm id>, @MG REGISTERED <node id>, @MG RESULT <status> <body b64>
 //!   ESP32 -> Mac
+//!     @MG REFRESHING             a refresh is about to be sent: until TOKENS or REFRESH_KEPT, the
+//!                                server may rotate the pair without the Mac getting the new one
 //!     @MG TOKENS <access b64> <refresh b64> <access_expires_at>   the pair was rotated: save it now
 //!                                (the old refresh token is spent); expiry in unix seconds, 0 unknown
+//!     @MG REFRESH_KEPT <status>  the refresh was answered without a rotation (or never reached the
+//!                                server): the saved pair is as it was; status 0 if none
 //!     @MG HELLO <version>, @MG ERR <text>, and log records as plain lines
 
 #![no_std]
@@ -51,6 +55,7 @@ use embassy_net::{Runner, Stack, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, with_timeout};
+use core::future::Future;
 use esp_backtrace as _;
 use esp_hal::Async;
 use esp_hal::clock::CpuClock;
@@ -63,7 +68,7 @@ use mbedtls_rs::{Session, Tls};
 
 use noise::{Handshake, Header, Inbound, Service, Transport};
 
-const VERSION: &str = "4";
+const VERSION: &str = "5";
 const NOISE_PATH: &str = "/v1/noise";
 const CONTROL_PATH: &str = "/api/gadget/control";
 const CHAT_PATH: &str = "/chat/stream";
@@ -273,17 +278,23 @@ async fn main(spawner: Spawner) -> ! {
                     continue;
                 }
                 info!("free heap before chat: {}", esp_alloc::HEAP.free());
-                // A dropped Wi-Fi link would otherwise only show as a timeout: report it at once,
-                // with the access point's reason.
-                let talk = with_timeout(Duration::from_secs(120), chat(stack, &tls, &trng, credentials, &message));
-                match select(talk, wifi.wait_for_disconnect_async()).await {
-                    Either::First(Ok(Ok(()))) => {}
-                    Either::First(Ok(Err(e))) => line::emit(format!("ERR {e}")).await,
-                    Either::First(Err(_)) => line::emit("ERR timed out".to_string()).await,
-                    Either::Second(Ok(info)) => {
-                        line::emit(format!("ERR Wi-Fi dropped: {:?} (RSSI {})", info.reason, info.rssi)).await;
+                // The VM lookup and any refresh are outside the chat's time limit: cutting a refresh
+                // short can lose a rotated pair. Each request there has a limit of its own.
+                let vm = match unless_wifi_drops(&mut wifi, fetch_vm_with_refresh(stack, &tls, credentials)).await {
+                    Ok(vm) => vm,
+                    Err(e) => {
+                        line::emit(format!("ERR {e}")).await;
+                        continue;
                     }
-                    Either::Second(Err(e)) => line::emit(format!("ERR Wi-Fi is not connected ({e:?})")).await,
+                };
+                line::emit(format!("VM {}", vm.id)).await;
+                let talk = async {
+                    with_timeout(Duration::from_secs(120), chat(stack, &tls, &trng, credentials, vm, &message))
+                        .await
+                        .unwrap_or_else(|_| Err("timed out".to_string()))
+                };
+                if let Err(e) = unless_wifi_drops(&mut wifi, talk).await {
+                    line::emit(format!("ERR {e}")).await;
                 }
             }
         }
@@ -291,29 +302,78 @@ async fn main(spawner: Spawner) -> ! {
 }
 
 
+/// Runs `work`, unless the Wi-Fi link drops first: that is reported at once, with the access
+/// point's reason, instead of as a timeout later.
+async fn unless_wifi_drops<T>(
+    wifi: &mut WifiController<'static>,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    match select(work, wifi.wait_for_disconnect_async()).await {
+        Either::First(result) => result,
+        Either::Second(Ok(info)) => Err(format!("Wi-Fi dropped: {:?} (RSSI {})", info.reason, info.rssi)),
+        Either::Second(Err(e)) => Err(format!("Wi-Fi is not connected ({e:?})")),
+    }
+}
+
+/// A secret that is wiped when dropped, a cancelled future's included.
+struct Secret(String);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// fetch_vms on its own connection, within 30 s.
+async fn fetch_vm(stack: Stack<'static>, tls: &Tls<'static>, device: &Device) -> Result<Vm, ApiError> {
+    with_timeout(Duration::from_secs(30), net::fetch_vm(stack, tls, device.api_host, &device.token))
+        .await
+        .unwrap_or_else(|_| Err(ApiError::Failed("fetch_vms: no answer in 30 s".to_string())))
+}
+
 /// The VM lookup, as the SDK's ESP32 firmware does it (app.c's fetch_vms_with_refresh): when
 /// fetch_vms refuses the access token (401 or 403), rotate the pair with the refresh token, store
 /// the new pair at once (here: hand it to the Mac), and retry fetch_vms once.
 async fn fetch_vm_with_refresh(stack: Stack<'static>, tls: &Tls<'static>, device: &mut Device) -> Result<Vm, String> {
-    let status = match net::fetch_vm(stack, tls, device.api_host, &device.token).await {
+    let status = match fetch_vm(stack, tls, device).await {
         Ok(vm) => return Ok(vm),
         Err(ApiError::Refused(status)) => status,
         Err(e) => return Err(e.to_string()),
     };
-    let Some(refresh_token) = &device.refresh_token else {
+    // Taken out for the attempt: put back only if the server certainly didn't rotate the pair. A
+    // refresh token whose rotation went unanswered isn't sent again in this boot: a second lost
+    // answer would leave the saved one two behind, and the gadget would have to pair again.
+    let Some(refresh_token) = device.refresh_token.take().map(Secret) else {
         return Err(format!("fetch_vms: HTTP {status}: access token refused, and no refresh token to renew it"));
     };
     warn!("fetch_vms refused the access token (HTTP {status}); refreshing the device token");
-    let tokens = match net::refresh_tokens(stack, tls, device.api_host, refresh_token, &device.node_id, None).await {
+    line::emit("REFRESHING".to_string()).await;
+    let refresh = net::refresh_tokens(stack, tls, device.api_host, &refresh_token.0, &device.node_id, None);
+    let result = with_timeout(Duration::from_secs(60), refresh)
+        .await
+        .unwrap_or_else(|_| Err(ApiError::Failed("refresh: no answer in 60 s".to_string())));
+    let tokens = match result {
         Ok(tokens) => tokens,
-        // A 401 from refresh is final: the pair is revoked (the SDK unpairs). A 403 is not proof
-        // of that: the SDK keeps the pair and tries again later.
-        Err(ApiError::Refused(401)) => return Err("refresh: HTTP 401: the device token is revoked (pair again)".to_string()),
-        Err(ApiError::Refused(status)) => {
-            return Err(format!("refresh: HTTP {status}: refused for now; the pair is kept (try again later)"));
+        Err(ApiError::Failed(e)) => {
+            return Err(format!(
+                "{e}: the server may have rotated the pair; the saved refresh token may now be one behind \
+                 (accepted once more): wait before trying again"
+            ));
         }
-        Err(e) => return Err(format!("refresh: {e}")),
+        Err(e) => {
+            let status = if let ApiError::Refused(status) = e { status } else { 0 };
+            line::emit(format!("REFRESH_KEPT {status}")).await;
+            device.refresh_token = Some(refresh_token.0.clone());
+            return Err(match e {
+                // A 401 from refresh is final: the pair is revoked (the SDK unpairs). A 403 is
+                // not proof of that: the SDK keeps the pair and tries again later.
+                ApiError::Refused(401) => "refresh: HTTP 401: the device token is revoked (pair again)".to_string(),
+                ApiError::Refused(status) => format!("refresh: HTTP {status}: refused for now; the pair is kept (try again later)"),
+                e => format!("{e}: not used by the server; the pair is kept (try again later)"),
+            });
+        }
     };
+    drop(refresh_token);
     // Saved before anything else: the server has spent the refresh token this replaces.
     let mut access = BASE64.encode(tokens.access_token.as_bytes());
     let mut refresh = BASE64.encode(tokens.refresh_token.as_bytes());
@@ -323,14 +383,11 @@ async fn fetch_vm_with_refresh(stack: Stack<'static>, tls: &Tls<'static>, device
     info!("device token refreshed (access expires at {})", tokens.access_expires_at);
     wipe(&mut device.token);
     device.token = tokens.access_token.clone();
-    if let Some(old) = &mut device.refresh_token {
-        wipe(old);
-    }
     device.refresh_token = Some(tokens.refresh_token.clone());
     drop(tokens); // wipes its copies
 
     // One retry; a second refusal is reported, not treated as unpairing (as the SDK).
-    net::fetch_vm(stack, tls, device.api_host, &device.token).await.map_err(|e| match e {
+    fetch_vm(stack, tls, device).await.map_err(|e| match e {
         ApiError::Refused(status) => format!("fetch_vms: HTTP {status}: the refreshed access token was refused too"),
         e => e.to_string(),
     })
@@ -341,11 +398,10 @@ async fn chat(
     stack: Stack<'static>,
     tls: &Tls<'static>,
     trng: &Trng,
-    device: &mut Device,
+    device: &Device,
+    vm: Vm,
     message: &str,
 ) -> Result<(), String> {
-    let vm = fetch_vm_with_refresh(stack, tls, device).await?;
-    line::emit(format!("VM {}", vm.id)).await;
 
     let host = device.noise_host;
     let mut rx_buf = alloc::vec![0u8; 8192];
