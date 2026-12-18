@@ -1,21 +1,28 @@
 //! Muse gadget chat test (bare-metal Rust: esp-hal, esp-radio, embassy-net, mbedtls-rs).
 //!
-//! Posts one chat message to Muse from the ESP32-S3 itself, as the official Linux SDK's
-//! `LinkSession.send_chat()` does:
-//!   Wi-Fi -> HTTPS GET <api>/fetch_vms (Bearer device token) -> VM id and token
+//! Posts one chat message to Muse from the ESP32-S3 itself. The device-token handling and
+//! link.register follow the official SDK's ESP32 firmware (`esp32/main/app.c`, `vm_api.c`,
+//! `noise_control.cpp`); the chat request follows `LinkSession.send_chat()`:
+//!   Wi-Fi -> HTTPS GET <api>/fetch_vms (Bearer access token) -> VM id and token
+//!     (on 401/403: POST <api>/device_token/refresh with the refresh token, hand the new pair to
+//!      the Mac, retry fetch_vms once)
 //!   -> TLS (Mbed TLS) -> WebSocket wss://<noise_host>/v1/noise?vm_id=... (Bearer vm token)
 //!   -> Noise_XX_25519_AESGCM_SHA256 -> link.register on POST /api/gadget/control
 //!   -> POST /chat/stream {"message","output_modality","device_id"}
 //!
 //! The Mac drives it over the built-in USB Serial/JTAG, one line per message; only lines starting
-//! with `@MG ` count. For testing, the pairing's device token is handed over here and kept in RAM
-//! only (never in flash). Secrets (Wi-Fi password, tokens) are never logged.
+//! with `@MG ` count. For testing, the pairing's tokens are handed over here and kept in RAM only
+//! (never in flash); the Mac's pairing record is where they live, so a rotated pair goes back to it
+//! (`@MG TOKENS`). Secrets (Wi-Fi password, tokens) are never logged.
 //!   Mac -> ESP32
 //!     @MG PING                                         -> @MG PONG <version>
 //!     @MG WIFI <ssid b64> <password b64>               -> @MG WIFI_OK <ip> | @MG ERR ...
-//!     @MG TOKEN <device token b64> <node id> [<api url> [<noise host>]]  -> @MG TOKEN_OK <node id>
+//!     @MG TOKEN <access token b64> <node id> [<api url> [<noise host>]]  -> @MG TOKEN_OK <node id>
+//!     @MG REFRESH <refresh token b64 | ->   after TOKEN; `-` clears it  -> @MG REFRESH_OK <0|1>
 //!     @MG CHAT <message b64>    -> @MG VM <vm id>, @MG REGISTERED <node id>, @MG RESULT <status> <body b64>
 //!   ESP32 -> Mac
+//!     @MG TOKENS <access b64> <refresh b64> <access_expires_at>   the pair was rotated: save it now
+//!                                (the old refresh token is spent); expiry in unix seconds, 0 unknown
 //!     @MG HELLO <version>, @MG ERR <text>, and log records as plain lines
 
 #![no_std]
@@ -23,6 +30,7 @@
 
 extern crate alloc;
 
+use muse_gadget_esp32::vm::{ApiError, Vm};
 use muse_gadget_esp32::{line, net, vm};
 use net::{join_wifi, tcp_connect, tls_config};
 mod noise;
@@ -38,6 +46,7 @@ use alloc::vec::Vec;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_net::{Runner, Stack, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -54,23 +63,29 @@ use mbedtls_rs::{Session, Tls};
 
 use noise::{Handshake, Header, Inbound, Service, Transport};
 
-const VERSION: &str = "3";
+const VERSION: &str = "4";
 const NOISE_PATH: &str = "/v1/noise";
 const CONTROL_PATH: &str = "/api/gadget/control";
 const CHAT_PATH: &str = "/chat/stream";
 const APP_ID: &str = "musegadget";
 const CONTROL_STREAM: i64 = 1;
 const CHAT_STREAM: i64 = 3;
-const REGISTER_ID: &str = "esp32-register-1";
+/// What link.register says this gadget is, as the SDK's ESP32 firmware (`platform`, and
+/// CONFIG_MUSE_DEVICE_MODEL_ID / CONFIG_MUSE_DEVICE_MODEL_NAME's defaults).
+const PLATFORM: &str = "esp32";
+const MODEL_ID: &str = "muse-gadget";
+const MODEL_NAME: &str = "Muse Gadget";
 const MAX_WS_MESSAGE: usize = 64 * 1024;
 const MAX_RESULT: usize = 4096;
 
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
-/// What pairing gave the gadget, as in the SDK's pairing.json.
+/// What pairing gave the gadget (the pairing record's fields).
 struct Device {
     token: String,
+    /// The refresh token, if the Mac gave one: without it a refused access token is final.
+    refresh_token: Option<String>,
     node_id: String,
     api_host: &'static str,
     noise_host: &'static str,
@@ -78,13 +93,21 @@ struct Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        unsafe { self.token.as_bytes_mut().fill(0) };
+        wipe(&mut self.token);
+        if let Some(refresh) = &mut self.refresh_token {
+            wipe(refresh);
+        }
     }
+}
+
+fn wipe(text: &mut String) {
+    unsafe { text.as_bytes_mut().fill(0) };
 }
 
 enum Command {
     Wifi { ssid: String, password: String },
     Token(Device),
+    Refresh(Option<String>),
     Chat(String),
 }
 
@@ -133,7 +156,8 @@ async fn usb_reader(rx: UsbSerialJtagRx<'static, Async>) {
                 let (api, noise) = (parts.next(), parts.next());
                 match token {
                     Some(token) if !token.is_empty() && !token.contains(['\r', '\n']) && valid_node_id(&node_id) => {
-                        Command::Token(Device { token, node_id, api_host: api_host(api), noise_host: noise_host(noise) })
+                        let (api_host, noise_host) = (api_host(api), noise_host(noise));
+                        Command::Token(Device { token, refresh_token: None, node_id, api_host, noise_host })
                     }
                     Some(mut token) => {
                         unsafe { token.as_bytes_mut().fill(0) };
@@ -142,6 +166,17 @@ async fn usb_reader(rx: UsbSerialJtagRx<'static, Async>) {
                     None => return line::emit("ERR bad TOKEN".to_string()).await,
                 }
             }
+            "REFRESH" => match parts.next().unwrap_or("") {
+                "-" => Command::Refresh(None),
+                b64 => match decode_text(b64) {
+                    Some(token) if !token.is_empty() && !token.contains(['\r', '\n']) => Command::Refresh(Some(token)),
+                    Some(mut token) => {
+                        wipe(&mut token);
+                        return line::emit("ERR bad REFRESH".to_string()).await;
+                    }
+                    None => return line::emit("ERR bad REFRESH".to_string()).await,
+                },
+            },
             "CHAT" => match parts.next().and_then(decode_text) {
                 Some(message) if !message.is_empty() => Command::Chat(message),
                 _ => return line::emit("ERR bad CHAT".to_string()).await,
@@ -212,10 +247,24 @@ async fn main(spawner: Spawner) -> ! {
             Command::Token(new) => {
                 info!("device {} (API {}, Noise {})", new.node_id, new.api_host, new.noise_host);
                 line::emit(format!("TOKEN_OK {}", new.node_id)).await;
-                device = Some(new); // the old one wipes its token on drop
+                device = Some(new); // the old one wipes its tokens on drop
+            }
+            Command::Refresh(mut token) => {
+                let Some(current) = &mut device else {
+                    if let Some(token) = &mut token {
+                        wipe(token);
+                    }
+                    line::emit("ERR no device token (send @MG TOKEN first)".to_string()).await;
+                    continue;
+                };
+                let set = token.is_some();
+                if let Some(mut old) = core::mem::replace(&mut current.refresh_token, token) {
+                    wipe(&mut old);
+                }
+                line::emit(format!("REFRESH_OK {}", set as u8)).await;
             }
             Command::Chat(message) => {
-                let Some(credentials) = &device else {
+                let Some(credentials) = &mut device else {
                     line::emit("ERR no device token (send @MG TOKEN first)".to_string()).await;
                     continue;
                 };
@@ -224,10 +273,17 @@ async fn main(spawner: Spawner) -> ! {
                     continue;
                 }
                 info!("free heap before chat: {}", esp_alloc::HEAP.free());
-                match with_timeout(Duration::from_secs(120), chat(stack, &tls, &trng, credentials, &message)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => line::emit(format!("ERR {e}")).await,
-                    Err(_) => line::emit("ERR timed out".to_string()).await,
+                // A dropped Wi-Fi link would otherwise only show as a timeout: report it at once,
+                // with the access point's reason.
+                let talk = with_timeout(Duration::from_secs(120), chat(stack, &tls, &trng, credentials, &message));
+                match select(talk, wifi.wait_for_disconnect_async()).await {
+                    Either::First(Ok(Ok(()))) => {}
+                    Either::First(Ok(Err(e))) => line::emit(format!("ERR {e}")).await,
+                    Either::First(Err(_)) => line::emit("ERR timed out".to_string()).await,
+                    Either::Second(Ok(info)) => {
+                        line::emit(format!("ERR Wi-Fi dropped: {:?} (RSSI {})", info.reason, info.rssi)).await;
+                    }
+                    Either::Second(Err(e)) => line::emit(format!("ERR Wi-Fi is not connected ({e:?})")).await,
                 }
             }
         }
@@ -235,15 +291,60 @@ async fn main(spawner: Spawner) -> ! {
 }
 
 
+/// The VM lookup, as the SDK's ESP32 firmware does it (app.c's fetch_vms_with_refresh): when
+/// fetch_vms refuses the access token (401 or 403), rotate the pair with the refresh token, store
+/// the new pair at once (here: hand it to the Mac), and retry fetch_vms once.
+async fn fetch_vm_with_refresh(stack: Stack<'static>, tls: &Tls<'static>, device: &mut Device) -> Result<Vm, String> {
+    let status = match net::fetch_vm(stack, tls, device.api_host, &device.token).await {
+        Ok(vm) => return Ok(vm),
+        Err(ApiError::Refused(status)) => status,
+        Err(e) => return Err(e.to_string()),
+    };
+    let Some(refresh_token) = &device.refresh_token else {
+        return Err(format!("fetch_vms: HTTP {status}: access token refused, and no refresh token to renew it"));
+    };
+    warn!("fetch_vms refused the access token (HTTP {status}); refreshing the device token");
+    let tokens = match net::refresh_tokens(stack, tls, device.api_host, refresh_token, &device.node_id, None).await {
+        Ok(tokens) => tokens,
+        // A 401 from refresh is final: the pair is revoked (the SDK unpairs). A 403 is not proof
+        // of that: the SDK keeps the pair and tries again later.
+        Err(ApiError::Refused(401)) => return Err("refresh: HTTP 401: the device token is revoked (pair again)".to_string()),
+        Err(ApiError::Refused(status)) => {
+            return Err(format!("refresh: HTTP {status}: refused for now; the pair is kept (try again later)"));
+        }
+        Err(e) => return Err(format!("refresh: {e}")),
+    };
+    // Saved before anything else: the server has spent the refresh token this replaces.
+    let mut access = BASE64.encode(tokens.access_token.as_bytes());
+    let mut refresh = BASE64.encode(tokens.refresh_token.as_bytes());
+    line::emit(format!("TOKENS {access} {refresh} {}", tokens.access_expires_at)).await;
+    wipe(&mut access);
+    wipe(&mut refresh);
+    info!("device token refreshed (access expires at {})", tokens.access_expires_at);
+    wipe(&mut device.token);
+    device.token = tokens.access_token.clone();
+    if let Some(old) = &mut device.refresh_token {
+        wipe(old);
+    }
+    device.refresh_token = Some(tokens.refresh_token.clone());
+    drop(tokens); // wipes its copies
+
+    // One retry; a second refusal is reported, not treated as unpairing (as the SDK).
+    net::fetch_vm(stack, tls, device.api_host, &device.token).await.map_err(|e| match e {
+        ApiError::Refused(status) => format!("fetch_vms: HTTP {status}: the refreshed access token was refused too"),
+        e => e.to_string(),
+    })
+}
+
 /// One chat: connect, handshake, register, post, report.
 async fn chat(
     stack: Stack<'static>,
     tls: &Tls<'static>,
     trng: &Trng,
-    device: &Device,
+    device: &mut Device,
     message: &str,
 ) -> Result<(), String> {
-    let vm = net::fetch_vm(stack, tls, device.api_host, &device.token).await?;
+    let vm = fetch_vm_with_refresh(stack, tls, device).await?;
     line::emit(format!("VM {}", vm.id)).await;
 
     let host = device.noise_host;
@@ -307,7 +408,29 @@ async fn next_frame<S: embedded_io_async::Read + embedded_io_async::Write>(
     }
 }
 
-/// link.register on the control stream, as LinkSession does, so the chat is this device's.
+/// A random version-4 UUID.
+fn uuid4(trng: &Trng) -> String {
+    let r: [u8; 16] = random(trng);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        u32::from_le_bytes(r[0..4].try_into().unwrap()),
+        u16::from_le_bytes(r[4..6].try_into().unwrap()),
+        u16::from_le_bytes(r[6..8].try_into().unwrap()) & 0x0FFF,
+        (u16::from_le_bytes(r[8..10].try_into().unwrap()) & 0x3FFF) | 0x8000,
+        u64::from_le_bytes([r[10], r[11], r[12], r[13], r[14], r[15], 0, 0]),
+    )
+}
+
+/// The name the pair firmware advertises for this node id (`gadget-1a2b3c` -> `MuseGadget1A2B3C`);
+/// the SDK's ESP32 firmware registers with its BLE name.
+fn display_name(node_id: &str) -> String {
+    let suffix = node_id.rsplit_once('-').map_or("", |(_, hex)| hex);
+    format!("MuseGadget{}", suffix.to_ascii_uppercase())
+}
+
+/// link.register on the control stream, so the chat is this device's. The request is the SDK's
+/// ESP32 firmware's (noise_control.cpp), less what this test gadget doesn't have (commands_v2,
+/// boot, network_ssid).
 async fn register<S: embedded_io_async::Read + embedded_io_async::Write>(
     stream: &mut S,
     transport: &mut Transport,
@@ -325,12 +448,24 @@ async fn register<S: embedded_io_async::Read + embedded_io_async::Write>(
         u64::from_le_bytes(random(trng)),
     );
     send_all(stream, trng, open).await?;
-    let json = format!(
-        "{{\"type\":\"req\",\"id\":\"{REGISTER_ID}\",\"method\":\"link.register\",\"params\":{{\
-         \"node_id\":\"{node_id}\",\"display_name\":\"ESP32 test gadget\",\"platform\":\"linux\",\
-         \"version\":\"0.1.0\",\"device_family\":\"gadget\",\"model_id\":\"muse-gadget-linux\",\
-         \"metadata\":{{\"model_name\":\"Linux gadget\"}},\"is_wakeup_supported\":false,\"commands_v2\":{{}}}}}}"
-    );
+    let register_id = uuid4(trng);
+    let json = serde_json::json!({
+        "type": "req",
+        "id": register_id,
+        "method": "link.register",
+        "params": {
+            "node_id": node_id,
+            "display_name": display_name(node_id),
+            "platform": PLATFORM,
+            "version": env!("CARGO_PKG_VERSION"),
+            "device_family": "gadget",
+            "model_id": MODEL_ID,
+            "is_wakeup_supported": false,
+            "metadata": { "model_name": MODEL_NAME },
+            "commands_v2": {},
+        },
+    })
+    .to_string();
     let mut message = (json.len() as u32).to_le_bytes().to_vec(); // u32 little-endian length, then JSON
     message.extend_from_slice(json.as_bytes());
     let chunk =
@@ -358,16 +493,17 @@ async fn register<S: embedded_io_async::Read + embedded_io_async::Write>(
             if pending.len() < 4 + len {
                 break;
             }
-            let text = String::from_utf8_lossy(&pending[4..4 + len]).into_owned();
+            let reply: Option<serde_json::Value> = serde_json::from_slice(&pending[4..4 + len]).ok();
             pending.drain(..4 + len);
-            if text.contains(REGISTER_ID) {
-                info!("register reply: {}", &text[..text.len().min(200)]);
-                // As LinkSession._handle: rejected only on an error or "ok": false.
-                return if text.contains("\"error\"") || text.contains("\"ok\":false") {
-                    Err("link.register rejected".to_string())
-                } else {
-                    Ok(())
-                };
+            let Some(reply) = reply else { continue };
+            if reply.get("id").and_then(serde_json::Value::as_str) == Some(register_id.as_str()) {
+                let text = reply.to_string();
+                info!("register reply: {}", &text[..text.floor_char_boundary(200)]);
+                // As the ESP32 firmware: rejected only when "error" is there and neither null nor
+                // false (and on "ok": false).
+                let error = reply.get("error").is_some_and(|e| !e.is_null() && e.as_bool() != Some(false));
+                let refused = reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false);
+                return if error || refused { Err("link.register rejected".to_string()) } else { Ok(()) };
             }
         }
     }
@@ -400,15 +536,7 @@ async fn post_chat<S: embedded_io_async::Read + embedded_io_async::Write>(
         "{{\"message\":\"{}\",\"output_modality\":\"text\",\"device_id\":\"{node_id}\"}}",
         json_escape(message)
     );
-    let r: [u8; 16] = random(trng);
-    let request_id = format!(
-        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
-        u32::from_le_bytes(r[0..4].try_into().unwrap()),
-        u16::from_le_bytes(r[4..6].try_into().unwrap()),
-        u16::from_le_bytes(r[6..8].try_into().unwrap()) & 0x0FFF,
-        (u16::from_le_bytes(r[8..10].try_into().unwrap()) & 0x3FFF) | 0x8000,
-        u64::from_le_bytes([r[10], r[11], r[12], r[13], r[14], r[15], 0, 0]),
-    );
+    let request_id = uuid4(trng);
     let headers = [
         Header { key: "Content-Type", value: "application/json" },
         Header { key: "x-request-id", value: &request_id },

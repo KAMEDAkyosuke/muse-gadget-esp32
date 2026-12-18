@@ -94,16 +94,37 @@ pub fn tls_config(name: &core::ffi::CStr) -> Result<SessionConfig<'_>, String> {
     }))
 }
 
+/// Opens a TLS session to `$host`:443 as `$session` and runs `$body` with it.
+macro_rules! with_api_session {
+    ($stack:expr, $tls:expr, $host:expr, |$session:ident| $body:expr) => {{
+        let mut rx_buf = alloc::vec![0u8; 8192];
+        let mut tx_buf = alloc::vec![0u8; 2048];
+        let mut socket = tcp_connect($stack, $host, &mut rx_buf, &mut tx_buf).await?;
+        let name = alloc::ffi::CString::new($host).map_err(|_| "bad host")?;
+        let config = tls_config(&name)?;
+        let mut $session = Session::new($tls.reference(), &mut socket, &config).map_err(|e| format!("TLS: {e:?}"))?;
+        $session.connect().await.map_err(|e| format!("TLS handshake with {}: {e:?}", $host))?;
+        let result = $body;
+        let _ = $session.close().await;
+        result
+    }};
+}
+
 /// The VM lookup (`GET <api>/fetch_vms`) on its own TLS connection.
-pub async fn fetch_vm(stack: Stack<'static>, tls: &Tls<'static>, api_host: &str, token: &str) -> Result<vm::Vm, String> {
-    let mut rx_buf = alloc::vec![0u8; 8192];
-    let mut tx_buf = alloc::vec![0u8; 2048];
-    let mut socket = tcp_connect(stack, api_host, &mut rx_buf, &mut tx_buf).await?;
-    let name = alloc::ffi::CString::new(api_host).map_err(|_| "bad host")?;
-    let config = tls_config(&name)?;
-    let mut session = Session::new(tls.reference(), &mut socket, &config).map_err(|e| format!("TLS: {e:?}"))?;
-    session.connect().await.map_err(|e| format!("TLS handshake with {api_host}: {e:?}"))?;
-    let vm = vm::fetch(&mut session, api_host, token).await?;
-    let _ = session.close().await;
-    Ok(vm)
+pub async fn fetch_vm(stack: Stack<'static>, tls: &Tls<'static>, api_host: &str, token: &str) -> Result<vm::Vm, vm::ApiError> {
+    with_api_session!(stack, tls, api_host, |session| vm::fetch(&mut session, api_host, token).await)
+}
+
+/// The token rotation (`POST <api>/device_token/refresh`) on its own TLS connection.
+pub async fn refresh_tokens(
+    stack: Stack<'static>,
+    tls: &Tls<'static>,
+    api_host: &str,
+    refresh_token: &str,
+    node_id: &str,
+    sdk_token: Option<&str>,
+) -> Result<vm::Tokens, vm::ApiError> {
+    with_api_session!(stack, tls, api_host, |session| {
+        vm::refresh(&mut session, api_host, refresh_token, node_id, sdk_token).await
+    })
 }

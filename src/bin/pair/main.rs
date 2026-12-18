@@ -194,7 +194,7 @@ async fn net_worker(mut wifi: WifiController<'static>, stack: Stack<'static>, tl
                 let ok = joined.is_ok();
                 NET_REPLIES.send(NetReply::Joined { generation, result: joined }).await;
                 if ok {
-                    let result = net::fetch_vm(stack, tls, api_host, &token).await.map(|vm| vm.id.clone());
+                    let result = net::fetch_vm(stack, tls, api_host, &token).await.map(|vm| vm.id.clone()).map_err(|e| e.to_string());
                     NET_REPLIES.send(NetReply::Checked { generation, result }).await;
                 }
                 wipe(&mut token);

@@ -5,14 +5,15 @@ Bare-metal Rust firmware (esp-hal, esp-radio, embassy; no ESP-IDF) for an ESP32-
 | Binary | What it does |
 |---|---|
 | `pair` | Muse Link setup on the ESP32 alone: it advertises, runs the pairing, joins the Wi-Fi the app picks and checks the device token. It keeps nothing, and hands the pairing record to the Mac over USB once. |
-| `chat` | Posts a chat message to Muse from the ESP32 itself: it looks up the VM with the device token, then talks to it over Wi-Fi, TLS, WebSocket and Noise. |
+| `chat` | Posts a chat message to Muse from the ESP32 itself: it looks up the VM with the device token, then talks to it over Wi-Fi, TLS, WebSocket and Noise. When the access token is refused, it refreshes the token pair as the SDK's ESP32 firmware does, and hands the new pair back to the Mac. |
 
 Tested on an ESP32-S3 with 8 MB flash and no PSRAM, on `/dev/cu.usbmodem1101` (built-in USB Serial/JTAG).
 
 ```
 Pairing:  Muse app ──BLE──▶ ESP32 (pair) ── Wi-Fi: fetch_vms ── USB: pairing record ──▶ Mac (tools/esp32_pair.sh) ──▶ FILE
-Chat:     Mac (tools/esp32_chat.sh) ──USB: Wi-Fi + device token──▶ ESP32 (chat)
+Chat:     Mac (tools/esp32_chat.sh) ──USB: Wi-Fi + device tokens──▶ ESP32 (chat)
             ESP32 ── HTTPS GET https://api.muse.ai/fetch_vms ──▶ VM id + VM token
+              on 401/403: POST /device_token/refresh ──▶ new pair ──USB──▶ Mac ──▶ FILE, then fetch_vms again
             ESP32 ── wss://hatch.metaaivm.com/v1/noise?vm_id=… ── Noise_XX_25519_AESGCM_SHA256
                        ├─ POST /api/gadget/control   link.register
                        └─ POST /chat/stream          {"message", "output_modality": "text", "device_id"}
@@ -104,27 +105,59 @@ tools/esp32_chat.sh -v --ssid MyWiFi --password - --pairing ~/muse/pairing.json 
 | Option | Value |
 |---|---|
 | `--ssid`, `--password` | Wi-Fi (2.4 GHz); `--password ""` for an open network |
-| `--pairing` | A pairing record (from `tools/esp32_pair.sh`). The script takes the token, node id, API URL and Noise host from it, reading the JSON with `plutil` on macOS, else `jq`. |
-| `--token`, `--node-id` | Or give the device token (`access_token`) and node id directly; they override `--pairing` |
+| `--pairing` | A pairing record (from `tools/esp32_pair.sh`). The script takes the tokens, node id, API URL and Noise host from it, reading the JSON with `plutil` on macOS, else `jq`. When the ESP32 refreshes the tokens, the script writes the new pair back into this file (see below). |
+| `--token`, `--node-id` | Or give the access token and node id directly; they override `--pairing`. The refresh token is not sent then, so a refused access token is final. |
 | `--api`, `--noise-host` | Optional; the pairing's `api_url_v2` and `noise_host` (default: the firmware's) |
 | `--port` | Default `/dev/cu.usbmodem1101` |
 | `-v` | Show the ESP32's log lines |
 
 Give `-` for `--token` or `--password` to type it without echo (or pipe it on stdin), so it stays out of `ps` and the shell history.
 
-For testing, the device token is handed over USB and **kept in RAM only**: nothing is written to flash, and a reset forgets it. A standalone gadget would keep it in NVS instead. The firmware wipes the Wi-Fi password, the device token and the VM token from memory once it is done with them. They are never logged.
+For testing, the device tokens are handed over USB and **kept in RAM only**: nothing is written to flash, and a reset forgets them. The pairing record on the Mac is where they live. A standalone gadget would keep them in NVS instead, as the SDK's ESP32 firmware does. The firmware wipes the Wi-Fi password, the device tokens and the VM token from memory once it is done with them. They are never logged.
 
 The API base and the Noise host must be on the SDK's allowlist (`api.muse.ai`, `hatch-api.meta.ai`; `hatch.metaaivm.com`). Anything else falls back to the default.
+
+### Device token refresh
+
+The request is the same in the SDK's Linux and ESP32 versions: `POST <api>/device_token/refresh` with `Authorization: Bearer hatch_refresh:<raw refresh token>` (the part after the last `:`) and the body `{"device_id":"<node id>"}`. The access token is never sent: the SDK notes that this leg mints a pair that every endpoint then rejects. Each refresh rotates **both** tokens, and the server accepts only the latest refresh token or the one before it.
+
+The two versions differ in when they refresh, because they assume different lifetimes for the access token:
+
+| | Linux (`linux/src/musegadget/service.py`) | ESP32 (`esp32/main/app.c`, `vm_api.c`) |
+|---|---|---|
+| Access token lifetime assumed | About 4 hours | 365 days, "the API service advertises" (`Kconfig.projbuild`) |
+| Refresh ahead of time | 3 hours after the pair was saved (OS clock) | Every 30 days of uptime, as a safety net |
+| Refresh when fetch_vms refuses | On 401 | On 401 or 403 |
+| Refresh tries | One, 15 s | Up to 4, with backoff |
+| After a refresh with no usable answer | Doesn't send that refresh token again for 300 s | Keeps the pair and backs off |
+
+Neither checks the lifetime it assumes, and the SDK's own comments disagree: one (`app.c`) says the 365 days belong to the refresh token and `expires_in` (14400 s) to the access token. In a test on 2026-12-18 a refresh returned `expires_in` 86400 (24 hours). The tokens are opaque (not JWTs), so they don't tell. How long a gadget can go unused before it has to pair again depends on the refresh token's lifetime, which is not known for sure.
+
+This firmware follows the ESP32 version:
+
+- It refreshes only when `fetch_vms` refuses the access token with **401 or 403**, then retries `fetch_vms` once. A second refusal is reported as an error. It works whatever the access token's real lifetime is; only how often a refresh happens changes.
+- The ESP32 sends the new pair to the Mac at once (`@MG TOKENS`), before it uses it. `tools/esp32_chat.sh` writes the pair into the `--pairing` file: it writes a copy with the same mode, then renames it over the original. If the save fails, the script stops. The file then still holds the previous refresh token, which the server accepts once more.
+- The pairing record also gets `access_expires_at`: the server's `Date` header plus `expires_in`, in unix seconds. The board has no clock, so the ESP32 computes this from the server's time, as the SDK does. It is only a note: nothing refreshes on it.
+- If the refresh itself gets **401**, the tokens are revoked: pair again. On **403**, or when the server doesn't answer, the pair is kept and you can try again later.
+- Not ported: the 30-day uptime refresh (this firmware never runs that long), retries with backoff, holding back a refresh token whose rotation went unanswered, and the `sdk_token` that the refresh body carries when one is configured.
+
+Tested on 2026-12-18: with a broken access token, `fetch_vms` answered 401, the refresh succeeded, the new pair was saved to the pairing record, and the chat went through with it.
 
 ### USB line protocol
 
 | Direction | Line | Meaning |
 |---|---|---|
-| Mac → ESP32 | `@MG PING` | Answered with `@MG PONG 3` |
+| Mac → ESP32 | `@MG PING` | Answered with `@MG PONG 4` |
 | | `@MG WIFI <ssid b64> <password b64>` | Join Wi-Fi → `@MG WIFI_OK <ip>` |
-| | `@MG TOKEN <device token b64> <node id> [<api url> [<noise host>]]` | The pairing's token (RAM only) → `@MG TOKEN_OK <node id>`. `-` means the default. |
-| | `@MG CHAT <message b64>` | `fetch_vms`, connect, register, post → `@MG VM <vm id>`, `@MG REGISTERED <node id>`, `@MG RESULT <status> <body b64>` |
-| ESP32 → Mac | `@MG HELLO 3` / `@MG ERR <text>` | Booted / error |
+| | `@MG TOKEN <access token b64> <node id> [<api url> [<noise host>]]` | The pairing's access token (RAM only) → `@MG TOKEN_OK <node id>`. `-` means the default. |
+| | `@MG REFRESH <refresh token b64 \| ->` | After `TOKEN`: the pairing's refresh token (RAM only); `-` clears it → `@MG REFRESH_OK <0\|1>` |
+| | `@MG CHAT <message b64>` | `fetch_vms` (refreshing if refused), connect, register, post → `@MG VM <vm id>`, `@MG REGISTERED <node id>`, `@MG RESULT <status> <body b64>` |
+| ESP32 → Mac | `@MG TOKENS <access b64> <refresh b64> <access_expires_at>` | The pair was rotated: save it now. `0` means the expiry is unknown. |
+| | `@MG HELLO 4` / `@MG ERR <text>` | Booted / error |
+
+### link.register
+
+The ESP32 registers as the SDK's ESP32 firmware does (`noise_control.cpp`): `"platform":"esp32"`, `"model_id":"muse-gadget"`, `"device_family":"gadget"`, `"metadata":{"model_name":"Muse Gadget"}`, the advertised name (`MuseGadgetXXXXXX`) as `display_name`, the crate version as `version`, and a random request id. The reply counts as a refusal only when its `error` is there and is neither `null` nor `false`, or when `ok` is `false`. Not sent: `commands_v2` entries, `boot` and `metadata.network_ssid`.
 
 ### TLS
 
@@ -136,7 +169,7 @@ Mbed TLS (mbedtls-rs, software crypto) checks the chain against `certs/ca-roots.
 |---|---|
 | `src/line.rs` | `@MG` line I/O over USB Serial/JTAG and the USB logger (shared) |
 | `src/gatt.rs` | Setup GATT service and advertisement (`ble`) |
-| `src/net.rs`, `src/vm.rs` | Wi-Fi join, TCP/TLS, `fetch_vms` (`net`) |
+| `src/net.rs`, `src/vm.rs` | Wi-Fi join, TCP/TLS, `fetch_vms`, `device_token/refresh` (`net`) |
 | `src/bin/pair/main.rs` | BLE + Wi-Fi setup controller (`ble_setup.py`'s commands) |
 | `src/bin/pair/protocol.rs` | Pairing v5 crypto and state, BLE chunk framing |
 | `tools/esp32_pair.sh` | Mac driver for `pair` |
@@ -149,4 +182,7 @@ Mbed TLS (mbedtls-rs, software crypto) checks the chain against `certs/ca-roots.
 
 ## License
 
-Apache License 2.0 (see [LICENSE](LICENSE)). The Noise, envelope and VM lookup code, and the pairing protocol and BLE setup in `src/bin/pair/`, port [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk)'s `linux/src/musegadget/` (commit 093f530), © Meta Platforms, Inc. and affiliates, under the Apache License 2.0.
+Apache License 2.0 (see [LICENSE](LICENSE)). This ports code from [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk), © Meta Platforms, Inc. and affiliates, under the Apache License 2.0:
+
+- The device-token handling (`fetch_vms` status handling, `device_token/refresh`) and `link.register` follow its ESP32 firmware, `esp32/main/` (commit 295ead1).
+- The Noise, envelope and VM selection code, and the pairing protocol and BLE setup in `src/bin/pair/`, port its `linux/src/musegadget/` (commit 093f530).
