@@ -1,0 +1,685 @@
+//! Muse Link setup on the ESP32-S3 alone (bare-metal Rust: esp-hal, esp-radio with BLE and Wi-Fi
+//! coexistence, TrouBLE, embassy-net, mbedtls-rs).
+//!
+//! The ESP32 is the whole gadget during setup: it advertises, runs the pairing (ECDH, encrypted
+//! records), scans and joins the Wi-Fi the Muse app picks, checks the device token with
+//! `fetch_vms`, and answers `auth_ok`. It follows the official SDK's `ble_setup.py`.
+//!
+//! The pairing result is not kept on the ESP32 (no NVS): it goes out over USB once, as
+//! `@MG PAIRED <record>`, for the Mac to save where it is told to (tools/esp32_pair.sh). The chat
+//! firmware takes it from there.
+//!
+//! USB line protocol (one message per line; only lines starting with `@MG ` count):
+//!   Mac -> ESP32
+//!     @MG PING                       -> @MG PONG <version> <ble name> <node id>
+//!     @MG SDK_TOKEN <token b64 | ->  SDK token to hand the app with `pairing_confirmed` (RAM only;
+//!                                    `-` clears it)
+//!   ESP32 -> Mac
+//!     @MG HELLO <version>            booted
+//!     @MG READY <ble name> <node id> advertising
+//!     @MG CONN / @MG DISC <reason>   phone connected / disconnected
+//!     @MG STEP <what>                setup progress (no secrets)
+//!     @MG PAIRED <record json b64>   setup done: the pairing record (holds the device tokens)
+//!     @MG ERR <text>                 error
+//!   and log records as plain lines.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod protocol;
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use embassy_executor::Spawner;
+use embassy_futures::join::join;
+use embassy_futures::select::{Either, select};
+use embassy_net::{Runner as NetRunner, Stack, StackResources};
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_time::{Duration, Instant, Timer, with_timeout};
+use esp_backtrace as _;
+use esp_hal::Async;
+use esp_hal::clock::CpuClock;
+use esp_hal::rng::{Trng, TrngSource};
+use esp_hal::timer::timg::TimerGroup;
+use esp_hal::usb::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx};
+use esp_radio::ble::controller::BleConnector;
+use esp_radio::wifi::scan::ScanConfig;
+use esp_radio::wifi::{AuthenticationMethod, Interface, WifiController};
+use log::{info, warn};
+use mbedtls_rs::Tls;
+use muse_gadget_esp32::gatt::{Server, advertisement, store_tx};
+use muse_gadget_esp32::{line, net, vm};
+use serde_json::{Map, Value, json};
+use trouble_host::prelude::*;
+
+use protocol::{Assembler, Identity, Session};
+
+const VERSION: &str = "4";
+/// What device_info and the transcript name (the official Linux SDK's default).
+const FIRMWARE_VERSION: &str = "0.1.0";
+/// Manufacturer-data flags, as the official Linux SDK sends.
+const MFG_FLAGS: u8 = 0x00;
+const CONNECTIONS_MAX: usize = 1;
+const L2CAP_CHANNELS_MAX: usize = 2; // signal + ATT
+const MAX_SCAN_RESULTS: usize = 20;
+
+const SENSITIVE_ACTIONS: &[&str] =
+    &["provision", "provision_v2", "wifi_scan", "ota", "device.ota", "unpair", "set_wifi", "set_auth"];
+const PLAINTEXT_STATUSES: &[&str] = &[
+    "error_encryption_required",
+    "error_pairing_invalid_hello",
+    "error_pairing_unavailable",
+    "error_pairing_decrypt",
+];
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+/// "<ble name> <node id>", for PONG.
+static IDENTITY: BlockingMutex<CriticalSectionRawMutex, RefCell<String>> = BlockingMutex::new(RefCell::new(String::new()));
+
+static SDK_TOKEN: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<String>>> =
+    BlockingMutex::new(RefCell::new(None));
+
+/// Work for the Wi-Fi side, which owns the Wi-Fi controller and does the slow network steps.
+enum NetRequest {
+    Scan,
+    Provision { generation: u32, ssid: String, password: String, api_host: &'static str, token: String },
+}
+
+enum NetReply {
+    Scan(Vec<(String, i8, bool)>),
+    Joined { generation: u32, result: Result<String, String> },
+    Checked { generation: u32, result: Result<String, String> },
+}
+
+static NET_REQUESTS: Channel<CriticalSectionRawMutex, NetRequest, 2> = Channel::new();
+static NET_REPLIES: Channel<CriticalSectionRawMutex, NetReply, 4> = Channel::new();
+
+fn now_ms() -> u64 {
+    Instant::now().as_millis()
+}
+
+fn wipe(text: &mut String) {
+    unsafe { text.as_bytes_mut().fill(0) };
+}
+
+#[embassy_executor::task]
+async fn usb_reader(rx: UsbSerialJtagRx<'static, Async>) {
+    line::read_lines(rx, async |command: &str| {
+        let (verb, rest) = command.split_once(' ').unwrap_or((command, ""));
+        match verb {
+            "PING" => {
+                let identity = IDENTITY.lock(|cell| cell.borrow().clone());
+                line::emit(format!("PONG {VERSION} {identity}")).await
+            }
+            "SDK_TOKEN" => {
+                let token = match rest.trim() {
+                    "-" => None,
+                    b64 => match BASE64.decode(b64).ok().and_then(|t| String::from_utf8(t).ok()) {
+                        Some(t) if valid_sdk_token(&t) => Some(t),
+                        _ => return line::emit("ERR bad SDK_TOKEN".to_string()).await,
+                    },
+                };
+                let set = token.is_some();
+                SDK_TOKEN.lock(|cell| {
+                    if let Some(mut old) = cell.replace(token) {
+                        wipe(&mut old);
+                    }
+                });
+                line::emit(format!("SDK_TOKEN_OK {}", set as u8)).await;
+            }
+            _ => line::emit("ERR unknown command".to_string()).await,
+        }
+    })
+    .await
+}
+
+/// `mgst_` + 43 base64url characters (the last one canonical), as the SDK checks.
+fn valid_sdk_token(token: &str) -> bool {
+    let Some(body) = token.strip_prefix("mgst_") else { return false };
+    body.len() == 43
+        && body.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        && b"AEIMQUYcgkosw048".contains(&body.as_bytes()[42])
+}
+
+#[embassy_executor::task]
+async fn net_task(mut runner: NetRunner<'static, Interface>) {
+    runner.run().await
+}
+
+/// The Wi-Fi side: scans, joins and checks the token, one request at a time.
+#[embassy_executor::task]
+async fn net_worker(mut wifi: WifiController<'static>, stack: Stack<'static>, tls: &'static Tls<'static>) {
+    loop {
+        match NET_REQUESTS.receive().await {
+            NetRequest::Scan => {
+                let found = match with_timeout(Duration::from_secs(15), wifi.scan_async(&ScanConfig::default())).await {
+                    Ok(Ok(list)) => list,
+                    Ok(Err(e)) => {
+                        warn!("Wi-Fi scan failed: {e:?}");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        warn!("Wi-Fi scan timed out");
+                        Vec::new()
+                    }
+                };
+                // Strongest first, one entry per name, no hidden networks.
+                let mut networks: Vec<(String, i8, bool)> = Vec::new();
+                for ap in found {
+                    let ssid = ap.ssid.as_str();
+                    if ssid.is_empty() || networks.iter().any(|(s, _, _)| s == ssid) {
+                        continue;
+                    }
+                    let secure = !matches!(ap.auth_method, None | Some(AuthenticationMethod::None));
+                    networks.push((ssid.to_string(), ap.signal_strength, secure));
+                }
+                networks.sort_by(|a, b| b.1.cmp(&a.1));
+                networks.truncate(MAX_SCAN_RESULTS);
+                NET_REPLIES.send(NetReply::Scan(networks)).await;
+            }
+            NetRequest::Provision { generation, ssid, mut password, api_host, mut token } => {
+                let joined = net::join_wifi(&mut wifi, stack, &ssid, &password).await;
+                wipe(&mut password);
+                let ok = joined.is_ok();
+                NET_REPLIES.send(NetReply::Joined { generation, result: joined }).await;
+                if ok {
+                    let result = net::fetch_vm(stack, tls, api_host, &token).await.map(|vm| vm.id.clone());
+                    NET_REPLIES.send(NetReply::Checked { generation, result }).await;
+                }
+                wipe(&mut token);
+            }
+        }
+    }
+}
+
+#[esp_rtos::main]
+async fn main(spawner: Spawner) -> ! {
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: esp_bootloader_esp_idf::RECLAIMED_MEMORY_SIZE);
+    esp_alloc::heap_allocator!(size: 176 * 1024);
+
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    esp_rtos::start(timg0.timer0);
+
+    // ESP32-S3 USB PHY: D+ is GPIO20, D- is GPIO19.
+    let usb = UsbSerialJtag::new(peripherals.USB_DEVICE, peripherals.GPIO20, peripherals.GPIO19, Default::default())
+        .unwrap();
+    let (rx, tx) = usb.into_async().split();
+    line::init_logger();
+    spawner.spawn(line::writer(tx).unwrap());
+    spawner.spawn(usb_reader(rx).unwrap());
+
+    let _trng_source = Box::leak(Box::new(TrngSource::new(peripherals.RNG, peripherals.ADC1)));
+    let trng = Trng::try_new().unwrap();
+    let tls: &'static Tls<'static> = Box::leak(Box::new(Tls::new(Box::leak(Box::new(Trng::try_new().unwrap()))).unwrap()));
+
+    // The gadget's identity, from the chip's MAC: a locally administered address, as the SDK makes.
+    let base = esp_hal::efuse::base_mac_address();
+    let mut octets = [0u8; 6];
+    octets.copy_from_slice(base.as_bytes());
+    octets[0] = (octets[0] & 0xFC) | 0x02;
+    let mac = octets.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+    let suffix = format!("{:02x}{:02x}{:02x}", octets[3], octets[4], octets[5]);
+    let node_id = format!("gadget-{suffix}");
+    let name: &'static str = Box::leak(format!("MuseGadget{}", suffix.to_ascii_uppercase()).into_boxed_str());
+    IDENTITY.lock(|cell| *cell.borrow_mut() = format!("{name} {node_id}"));
+    let identity = Identity {
+        node_id: node_id.clone(),
+        device_id: format!("hatch-link:{mac}"),
+        mac,
+        firmware_version: FIRMWARE_VERSION.to_string(),
+    };
+
+    // Wi-Fi (station) and its network stack.
+    let wifi = WifiController::new(peripherals.WIFI, Default::default()).unwrap();
+    let seed = u64::from_le_bytes(random(&trng));
+    let resources = Box::leak(Box::new(StackResources::<4>::new()));
+    let (stack, net_runner) =
+        embassy_net::new(Interface::station(), embassy_net::Config::dhcpv4(Default::default()), resources, seed);
+    spawner.spawn(net_task(net_runner).unwrap());
+    spawner.spawn(net_worker(wifi, stack, tls).unwrap());
+
+    // BLE.
+    let transport = BleConnector::new(peripherals.BT, Default::default()).unwrap();
+    let controller = ExternalController::<_, 1>::new(transport);
+    let host_resources =
+        Box::leak(Box::new(HostResources::<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX>::new()));
+    let ble = trouble_host::new(controller, host_resources).build();
+    let mut peripheral = ble.peripheral();
+    let runner = ble.runner();
+    let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig { name, appearance: &appearance::UNKNOWN }))
+        .unwrap();
+
+    line::emit(format!("HELLO {VERSION}")).await;
+    info!("free heap: {}", esp_alloc::HEAP.free());
+
+    let mut setup = Setup {
+        session: Session::new(identity),
+        assembler: Assembler::default(),
+        plaintext_blocked: false,
+        provisioning: false,
+        pending: None,
+        trng,
+        stack,
+    };
+
+    join(ble_task(runner), async {
+        loop {
+            let (adv_data, adv_len, scan_data, scan_len) = advertisement(name, MFG_FLAGS);
+            let advertiser = match peripheral
+                .advertise(
+                    &Default::default(),
+                    Advertisement::ConnectableScannableUndirected {
+                        adv_data: &adv_data[..adv_len],
+                        scan_data: &scan_data[..scan_len],
+                    },
+                )
+                .await
+            {
+                Ok(advertiser) => advertiser,
+                Err(e) => {
+                    line::emit(format!("ERR advertise {e:?}")).await;
+                    Timer::after_secs(1).await;
+                    continue;
+                }
+            };
+            line::emit(format!("READY {name} {node_id}")).await;
+            let conn = match advertiser.accept().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    line::emit(format!("ERR accept {e:?}")).await;
+                    continue;
+                }
+            };
+            let conn = match conn.with_attribute_server(&server) {
+                Ok(conn) => conn,
+                Err(e) => {
+                    line::emit(format!("ERR gatt {e:?}")).await;
+                    continue;
+                }
+            };
+            line::emit("CONN".to_string()).await;
+            setup.serve(&server, &conn).await;
+        }
+    })
+    .await;
+    unreachable!()
+}
+
+async fn ble_task<C: Controller, P: PacketPool>(mut runner: Runner<'_, C, P>) {
+    loop {
+        if let Err(e) = runner.run().await {
+            line::emit(format!("ERR ble {e:?}")).await;
+        }
+    }
+}
+
+fn random<const N: usize>(trng: &Trng) -> [u8; N] {
+    let mut out = [0u8; N];
+    for chunk in out.chunks_mut(4) {
+        let len = chunk.len();
+        chunk.copy_from_slice(&trng.random().to_le_bytes()[..len]);
+    }
+    out
+}
+
+/// What provision_v2 gave, kept until the token checks out.
+struct Pending {
+    access_token: String,
+    refresh_token: String,
+    username: String,
+    api_url: String,
+    api_url_v2: String,
+    noise_host: String,
+    preferred_vm_id: String,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        wipe(&mut self.access_token);
+        wipe(&mut self.refresh_token);
+    }
+}
+
+/// Something to do on the connection after handling a message.
+enum Out {
+    Send(String),
+    Raw(Vec<u8>),
+    Disconnect(u64),
+}
+
+/// The BLE setup commands (SetupController in the official SDK's ble_setup.py).
+struct Setup {
+    session: Session,
+    assembler: Assembler,
+    plaintext_blocked: bool,
+    provisioning: bool,
+    pending: Option<Pending>,
+    trng: Trng,
+    stack: Stack<'static>,
+}
+
+impl Setup {
+    async fn serve<P: PacketPool>(&mut self, server: &Server<'_>, conn: &GattConnection<'_, '_, P>) {
+        let rx_handle = server.setup.rx.handle;
+        let reason = loop {
+            let outs = match select(conn.next(), NET_REPLIES.receive()).await {
+                Either::First(GattConnectionEvent::Disconnected { reason }) => break reason,
+                Either::First(GattConnectionEvent::Gatt { event }) => {
+                    let mut outs = Vec::new();
+                    if let GattEvent::Write(write) = &event
+                        && write.handle() == rx_handle
+                    {
+                        let packet = write.with_data(|_, data| data.to_vec());
+                        if let Some(message) = self.assembler.feed(&packet) {
+                            self.handle_message(&message, false, &mut outs);
+                        }
+                    }
+                    match event.accept() {
+                        Ok(reply) => reply.send().await,
+                        Err(e) => warn!("GATT reply failed: {e:?}"),
+                    }
+                    outs
+                }
+                Either::First(_) => continue,
+                Either::Second(reply) => {
+                    let mut outs = Vec::new();
+                    self.handle_net_reply(reply, &mut outs).await;
+                    outs
+                }
+            };
+            for out in outs {
+                match out {
+                    Out::Send(text) => send(server, conn, text.as_bytes()).await,
+                    Out::Raw(data) => notify(server, conn, &data).await,
+                    Out::Disconnect(ms) => {
+                        Timer::after_millis(ms).await;
+                        conn.raw().disconnect();
+                    }
+                }
+            }
+        };
+        info!("BLE client disconnected ({reason:?}); clearing pairing session");
+        line::emit(format!("DISC {reason:?}")).await;
+        self.assembler.reset();
+        self.plaintext_blocked = false;
+        self.session.reset();
+    }
+
+    fn handle_message(&mut self, raw: &[u8], decrypted: bool, outs: &mut Vec<Out>) {
+        let Ok(command) = serde_json::from_slice::<Value>(raw) else {
+            info!("invalid command JSON ({} bytes)", raw.len());
+            self.status("error_invalid_command", 0, outs);
+            return;
+        };
+        let action = command.get("action").and_then(Value::as_str).unwrap_or("");
+        info!("RX action: {}{}", if action.is_empty() { "?" } else { action }, if decrypted { " (encrypted)" } else { "" });
+        let sensitive = SENSITIVE_ACTIONS.contains(&action);
+        let now = now_ms();
+
+        if !decrypted && action == "pairing_client_hello" {
+            let secret: [u8; 32] = random(&self.trng);
+            let nonce: [u8; 16] = random(&self.trng);
+            match self.session.handle_hello(&command, &secret, &nonce, now) {
+                Ok(ready) => {
+                    self.plaintext_blocked = true;
+                    outs.push(Out::Send(ready.to_string()));
+                    step("hello");
+                }
+                Err(status) => self.status(status, 0, outs),
+            }
+        } else if !decrypted && action == "pairing_encrypted" {
+            match self.session.decrypt(&command, now) {
+                Ok(plain) => self.handle_message(plain.as_bytes(), true, outs),
+                Err(status) => {
+                    self.status(status, 0, outs);
+                    outs.push(Out::Disconnect(300));
+                }
+            }
+        } else if action == "get_device_info" {
+            // Public, so always in plaintext; the app asks again before redoing the handshake.
+            outs.push(Out::Send(self.device_info().to_string()));
+        } else if !decrypted && self.plaintext_blocked {
+            info!("plaintext command ignored after pairing started: {action}");
+        } else if !decrypted && sensitive {
+            self.status("error_encryption_required", 0, outs);
+        } else if decrypted && action == "pairing_client_finished" {
+            let generation = self.session.handle_client_finished(&command, now);
+            if generation == 0 {
+                self.status(protocol::ERROR_DECRYPT, 0, outs);
+                outs.push(Out::Disconnect(300));
+                return;
+            }
+            info!("pairing confirmed (app consent)");
+            step("confirmed");
+            self.status("pairing_confirmed", generation, outs);
+        } else if decrypted && sensitive && !self.session.confirmed(now) {
+            self.status("error_pairing_confirm_required", 0, outs);
+        } else if decrypted && action == "wifi_scan" {
+            if NET_REQUESTS.try_send(NetRequest::Scan).is_err() {
+                self.status("error_operation_in_progress", 0, outs);
+            } else {
+                step("wifi_scan");
+            }
+        } else if decrypted && action == "provision_v2" {
+            self.handle_provision(&command, outs);
+        } else {
+            self.status("error_unknown_action", 0, outs);
+        }
+    }
+
+    fn device_info(&self) -> Value {
+        let mut info = Map::new();
+        info.insert("type".into(), "device_info".into());
+        info.insert("node_id".into(), self.session.identity.node_id.clone().into());
+        info.insert("version".into(), FIRMWARE_VERSION.into());
+        self.session.device_info(&mut info);
+        info.insert("build_sha".into(), "".into());
+        info.insert("network_ready".into(), self.stack.config_v4().is_some().into());
+        Value::Object(info)
+    }
+
+    fn handle_provision(&mut self, command: &Value, outs: &mut Vec<Out>) {
+        let text = |key: &str| command.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let (Some(ssid), Some(password)) =
+            (command.get("ssid").and_then(Value::as_str), command.get("password").and_then(Value::as_str))
+        else {
+            return self.status("error_missing_credentials", 0, outs);
+        };
+        if text("access_token").is_empty() || text("refresh_token").is_empty() || text("token_type") != "device" {
+            return self.status("error_missing_credentials", 0, outs);
+        }
+        // Refuse the whole setup if it names a server this gadget doesn't send credentials to.
+        if !api_allowed(&text("api_url")) || !api_allowed(&text("api_url_v2")) || !noise_allowed(&text("noise_host")) {
+            info!("setup named a server this gadget doesn't allow");
+            return self.status("error_invalid_host", 0, outs);
+        }
+        if self.provisioning {
+            return self.status("error_operation_in_progress", 0, outs);
+        }
+        let generation = self.session.mark_provisioning(now_ms());
+        if generation == 0 {
+            return self.status("error_pairing_confirm_required", 0, outs);
+        }
+        let preferred = text("preferred_vm_id");
+        let pending = Pending {
+            access_token: text("access_token"),
+            refresh_token: text("refresh_token"),
+            username: text("username"),
+            api_url: text("api_url"),
+            api_url_v2: text("api_url_v2"),
+            noise_host: text("noise_host"),
+            preferred_vm_id: if (1..=64).contains(&preferred.len()) && preferred.bytes().all(|c| (b'!'..=b'~').contains(&c)) {
+                preferred
+            } else {
+                String::new()
+            },
+        };
+        let api_host = api_host(&pending.api_url_v2);
+        let request = NetRequest::Provision {
+            generation,
+            ssid: ssid.to_string(),
+            password: password.to_string(),
+            api_host,
+            token: pending.access_token.clone(),
+        };
+        if NET_REQUESTS.try_send(request).is_err() {
+            return self.status("error_operation_in_progress", 0, outs);
+        }
+        self.provisioning = true;
+        self.pending = Some(pending);
+        step(&format!("wifi_connecting {ssid}"));
+        self.status("wifi_connecting", generation, outs);
+    }
+
+    async fn handle_net_reply(&mut self, reply: NetReply, outs: &mut Vec<Out>) {
+        let now = now_ms();
+        match reply {
+            NetReply::Scan(networks) => {
+                let list: Vec<Value> = networks
+                    .into_iter()
+                    .map(|(ssid, rssi, secure)| json!({ "ssid": ssid, "rssi": rssi, "secure": secure }))
+                    .collect();
+                info!("Wi-Fi scan: {} networks", list.len());
+                let message = json!({ "type": "wifi_scan_result", "networks": list });
+                match self.session.encrypt_json(&message.to_string(), 0, now) {
+                    Some(envelope) => outs.push(Out::Send(envelope.to_string())),
+                    None => info!("TX wifi_scan_result suppressed: no session"),
+                }
+            }
+            NetReply::Joined { generation, result: Ok(ip) } => {
+                step(&format!("wifi_connected {ip}"));
+                self.status("wifi_connected", generation, outs);
+            }
+            NetReply::Joined { generation, result: Err(e) } => {
+                warn!("Wi-Fi join failed: {e}");
+                step("wifi_failed");
+                // Stay in provisioning so the app can retry (as the firmware does).
+                self.session.extend_provisioning(generation, now);
+                self.status("wifi_failed", generation, outs);
+                self.provisioning = false;
+            }
+            NetReply::Checked { generation, result: Err(e) } => {
+                warn!("device token check failed: {e}");
+                step("auth_failed");
+                self.provisioning = false;
+                self.pending = None;
+                self.status("auth_failed", generation, outs);
+                outs.push(Out::Disconnect(500));
+            }
+            NetReply::Checked { generation, result: Ok(vm_id) } => {
+                self.provisioning = false;
+                let pending = self.pending.take();
+                match pending {
+                    Some(pending) if self.session.is_provisioning(generation, now) => {
+                        self.report(&pending).await;
+                        info!("setup complete (VM {vm_id})");
+                        step("auth_ok");
+                        self.status("auth_ok", generation, outs);
+                    }
+                    _ => {
+                        self.status("error_storage", generation, outs);
+                        outs.push(Out::Disconnect(500));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hands the pairing record to the Mac (the ESP32 keeps nothing): pairing.json's fields.
+    async fn report(&mut self, p: &Pending) {
+        let pairing_id: [u8; 16] = random(&self.trng);
+        let https = |url: &str| if url.starts_with("https://") { url.to_string() } else { String::new() };
+        let mut record = json!({
+            "access_token": p.access_token,
+            "refresh_token": p.refresh_token,
+            "token_type": "device",
+            "username": p.username,
+            "api_url": https(&p.api_url),
+            "api_url_v2": https(&p.api_url_v2),
+            "noise_host": p.noise_host,
+            "node_id": self.session.identity.node_id,
+            "pairing_id": pairing_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "sdk_token_hint": SDK_TOKEN.lock(|cell| cell.borrow().as_ref().map(|t| t[..12].to_string())).unwrap_or_else(|| "none".to_string()),
+        });
+        if !p.preferred_vm_id.is_empty() {
+            record["preferred_vm_id"] = p.preferred_vm_id.clone().into();
+        }
+        let mut text = record.to_string();
+        let encoded = BASE64.encode(text.as_bytes());
+        wipe(&mut text);
+        if let Some(Value::String(t)) = record.get_mut("access_token") {
+            wipe(t);
+        }
+        if let Some(Value::String(t)) = record.get_mut("refresh_token") {
+            wipe(t);
+        }
+        line::emit(format!("PAIRED {encoded}")).await;
+    }
+
+    /// Sends a status: encrypted in a session, else only the plaintext-allowed errors.
+    fn status(&mut self, status: &str, generation: u32, outs: &mut Vec<Out>) {
+        let envelope =
+            SDK_TOKEN.lock(|cell| self.session.encrypt_status(status, cell.borrow().as_deref(), generation, now_ms()));
+        if let Some(envelope) = envelope {
+            info!("TX status (encrypted #{}): {status}", envelope["counter"].as_str().unwrap_or("?"));
+            outs.push(Out::Send(envelope.to_string()));
+        } else if generation != 0 || self.plaintext_blocked || !PLAINTEXT_STATUSES.contains(&status) {
+            info!("TX status suppressed: {status}");
+        } else {
+            info!("TX status: {status}");
+            outs.push(Out::Raw(status.as_bytes().to_vec()));
+        }
+    }
+}
+
+fn step(what: &str) {
+    // Progress for the Mac; queued without waiting (dropped only if the USB queue is full).
+    line::try_emit(format!("STEP {what}"));
+}
+
+fn api_allowed(url: &str) -> bool {
+    url.is_empty() || vm::API_HOSTS.iter().any(|host| url.strip_prefix("https://") == Some(*host))
+}
+
+fn noise_allowed(host: &str) -> bool {
+    host.is_empty() || vm::NOISE_HOSTS.contains(&host)
+}
+
+fn api_host(api_url_v2: &str) -> &'static str {
+    let host = api_url_v2.strip_prefix("https://").map(|h| h.trim_end_matches('/'));
+    vm::API_HOSTS.iter().find(|&&h| Some(h) == host).copied().unwrap_or(vm::API_HOSTS[0])
+}
+
+/// Sends one message as notifications that fit the ATT MTU.
+async fn send<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>, data: &[u8]) {
+    let mtu = conn.raw().att_mtu() as usize;
+    let Some(packets) = protocol::encode_chunks(data, mtu) else {
+        warn!("message too large to send ({} bytes)", data.len());
+        return;
+    };
+    for (i, packet) in packets.iter().enumerate() {
+        if i > 0 {
+            Timer::after_millis(20).await;
+        }
+        notify(server, conn, packet).await;
+    }
+}
+
+async fn notify<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>, data: &[u8]) {
+    store_tx(server, data);
+    if let Err(e) = server.setup.tx.notify_raw(conn, data, true).await {
+        warn!("notify failed: {e:?}");
+    }
+}

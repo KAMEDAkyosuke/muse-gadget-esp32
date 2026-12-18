@@ -1,0 +1,5 @@
+target/
+.tools/
+# pairing records hold device tokens
+pairing*.json
+__pycache__/
