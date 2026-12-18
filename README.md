@@ -149,4 +149,4 @@ Mbed TLS (mbedtls-rs, software crypto) checks the chain against `certs/ca-roots.
 
 ## License
 
-Apache License 2.0. The Noise, envelope and VM lookup code ports [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk)'s `linux/src/musegadget/` (commit 093f530), © Meta Platforms, Inc. and affiliates, under the Apache License 2.0.
+Apache License 2.0 (see [LICENSE](LICENSE)). The Noise, envelope and VM lookup code, and the pairing protocol and BLE setup in `src/bin/pair/`, port [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk)'s `linux/src/musegadget/` (commit 093f530), © Meta Platforms, Inc. and affiliates, under the Apache License 2.0.
