@@ -6,12 +6,21 @@ version      = "0.1.0"
 license      = "Apache-2.0"
 autobins     = false
 
-# Two firmwares, one per binary; each needs its own feature (see the cargo aliases in
-# .cargo/config.toml: `cargo pair`, `cargo chat`).
+# Three firmwares, one per binary; each needs its own feature (see the cargo aliases in
+# .cargo/config.toml: `cargo pair-linux`, `cargo pair-esp32`, `cargo chat`).
+# pair-linux: a PC's setup, as the SDK's Linux version takes it (for the SDK's Linux client).
 [[bin]]
-name              = "pair"
-path              = "src/bin/pair/main.rs"
-required-features = ["pair"]
+name              = "pair-linux"
+path              = "src/bin/pair-linux/main.rs"
+required-features = ["pair-linux"]
+bench             = false
+test              = false
+
+# pair-esp32: the gadget's own setup, as the SDK's ESP32 firmware takes it (for chat).
+[[bin]]
+name              = "pair-esp32"
+path              = "src/bin/pair-esp32/main.rs"
+required-features = ["pair-esp32"]
 bench             = false
 test              = false
 
@@ -42,6 +51,8 @@ net = [
 chat = ["net", "dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:x25519-dalek", "dep:rand_core"]
 # Muse Link setup on the ESP32 alone: BLE and Wi-Fi together.
 pair = ["ble", "net", "esp-radio/coex", "dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:p256"]
+pair-linux = ["pair"]
+pair-esp32 = ["pair"]
 
 [dependencies]
 esp-hal = { version = "~1.3.0", features = ["esp32s3", "log-04", "unstable"] }

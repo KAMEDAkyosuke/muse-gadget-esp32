@@ -1,6 +1,10 @@
 #!/bin/bash
 # Have the ESP32 (chat firmware of muse-gadget-esp32) post one chat message to Muse.
 #
+# The chat firmware is the gadget that pair-esp32 set up: --pairing takes only a record from
+# pair-esp32 ("pairing_flow": "esp32"). A PC set up with pair-linux talks to Muse with the SDK's
+# Linux client instead (README: "Talking from a PC").
+#
 # Everything the ESP32 needs comes from the arguments: Wi-Fi credentials and what the gadget's
 # pairing gave it (device tokens, node id, and optionally the API URL and Noise host). The ESP32
 # keeps them in RAM only, looks up the VM (fetch_vms) and posts the chat on its own.
@@ -78,6 +82,11 @@ json_get() {
 }
 if [ -n "$pairing" ]; then
     [ -r "$pairing" ] || { echo "cannot read $pairing" >&2; exit 2; }
+    if [ "$(json_get "$pairing" pairing_flow)" != esp32 ]; then
+        echo "$pairing is not from pair-esp32. The chat firmware takes only the gadget's own setup;" >&2
+        echo "a PC's (pair-linux) talks to Muse with the SDK's Linux client (README: \"Talking from a PC\")." >&2
+        exit 2
+    fi
     if [ -z "$token" ]; then
         token=$(json_get "$pairing" access_token)
         refresh=$(json_get "$pairing" refresh_token) # only with the pairing's own access token

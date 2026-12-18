@@ -1,8 +1,11 @@
 //! The device side of Muse Gadget BLE pairing (protocol v5, community mode) and the BLE message
-//! framing, after the official SDK's `linux/src/musegadget/pairing.py` and `ble_framing.py`.
+//! framing, after the official SDK's `linux/src/musegadget/pairing.py` and `ble_framing.py`, and
+//! `esp32/main/link_pairing.c` for the button policy.
 //!
-//! `pairing_auth` is "none" and the policy `confirm_app`: a valid client-finished record confirms
-//! the session without a button. Community pairing keeps the setup secrets from passive
+//! `pairing_auth` is "none". The policy is either `confirm_app` (the Linux version: a valid
+//! client-finished record confirms the session) or `confirm_press` (the ESP32 version: after the
+//! client-finished record the device sends `confirm_required`, and only a press on the unit after
+//! that confirms, within 60 s). Community pairing keeps the setup secrets from passive
 //! eavesdroppers, but it doesn't authenticate the ECDH peer, so it doesn't stop an active
 //! man-in-the-middle.
 //!
@@ -23,13 +26,40 @@ use sha2::{Digest, Sha256};
 pub const VERSION: u64 = 5;
 pub const MODEL: &str = "hatch_link";
 pub const SUITE: &str = "p256-hkdf-sha256-aes-gcm-v1";
-pub const POLICY_APP: &str = "confirm_app";
 pub const AUTH_COMMUNITY: &str = "none";
+
+/// How a session is confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy {
+    /// `confirm_app`: the client-finished record confirms it (the SDK's Linux version).
+    App,
+    /// `confirm_press`: a press on the unit after `confirm_required` (the SDK's ESP32 version).
+    Press,
+}
+
+impl Policy {
+    pub fn name(self) -> &'static str {
+        match self {
+            Policy::App => "confirm_app",
+            Policy::Press => "confirm_press",
+        }
+    }
+
+    /// The transcript's `confirm_timeout_seconds` (PAIRING_CONFIRM_TIMEOUT_SECONDS for a press).
+    pub fn confirm_timeout_seconds(self) -> u64 {
+        match self {
+            Policy::App => 0,
+            Policy::Press => CONFIRM_TIMEOUT_MS / 1000,
+        }
+    }
+}
 
 const RECORD_LABEL: &str = "hatch-link ble setup v1";
 const SESSION_ID_LABEL: &[u8] = b"hatch-link session id v1";
 
 const CLIENT_FINISHED_TIMEOUT_MS: u64 = 60_000;
+/// How long a `confirm_press` session waits for the press (PAIRING_CONFIRM_TIMEOUT_US).
+const CONFIRM_TIMEOUT_MS: u64 = 60_000;
 const CONFIRMED_TIMEOUT_MS: u64 = 120_000;
 const PROVISIONING_TIMEOUT_MS: u64 = 120_000;
 
@@ -64,9 +94,10 @@ pub fn b64url_decode(value: Option<&Value>, max_chars: usize) -> Option<Vec<u8>>
 
 // ---- Key schedule -------------------------------------------------------------------------------
 
-/// The canonical v5 transcript (community, epoch 0, confirm_app); its SHA-256 is `transcript_hash`.
+/// The canonical v5 transcript (community, epoch 0); its SHA-256 is `transcript_hash`.
 #[allow(clippy::too_many_arguments)]
 pub fn transcript(
+    policy: Policy,
     device_id: &str,
     node_id: &str,
     mac: &str,
@@ -80,8 +111,10 @@ pub fn transcript(
         "hatch-link-pairing-v{VERSION}\nversion={VERSION}\ninitiator_role=mobile\nresponder_role=link\n\
          device_id={device_id}\nnode_id={node_id}\nmac={mac}\nmodel={MODEL}\nfirmware_version={firmware_version}\n\
          selected_cipher_suite={SUITE}\npairing_auth={AUTH_COMMUNITY}\npairing_auth_epoch=0\n\
-         pairing_policy={POLICY_APP}\nconfirm_timeout_seconds=0\nmobile_pub={mobile_pub}\ndevice_pub={device_pub}\n\
-         mobile_nonce={mobile_nonce}\ndevice_nonce={device_nonce}"
+         pairing_policy={}\nconfirm_timeout_seconds={}\nmobile_pub={mobile_pub}\ndevice_pub={device_pub}\n\
+         mobile_nonce={mobile_nonce}\ndevice_nonce={device_nonce}",
+        policy.name(),
+        policy.confirm_timeout_seconds(),
     )
 }
 
@@ -162,6 +195,8 @@ pub fn ecdh(device_secret: &[u8; 32], mobile_pub: &[u8]) -> Option<([u8; P256_PO
 pub enum State {
     Idle,
     WaitClientFinished,
+    /// `confirm_press`: waiting for the press.
+    ConfirmRequired,
     Ready,
     Provisioning,
 }
@@ -178,7 +213,10 @@ pub struct Identity {
 /// act on a newer one.
 pub struct Session {
     pub identity: Identity,
+    pub policy: Policy,
     generation: u32,
+    /// When the press prompt was armed (`confirm_required` sent); only a press after it counts.
+    armed_at: Option<u64>,
     state: State,
     deadline: u64,
     rx_key: Option<Aes256Gcm>,
@@ -189,10 +227,12 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(identity: Identity) -> Self {
+    pub fn new(identity: Identity, policy: Policy) -> Self {
         Self {
             identity,
+            policy,
             generation: 0,
+            armed_at: None,
             state: State::Idle,
             deadline: 0,
             rx_key: None,
@@ -212,7 +252,7 @@ impl Session {
         info.insert("pairing_protocol".into(), VERSION.into());
         info.insert("pairing_auth".into(), AUTH_COMMUNITY.into());
         info.insert("pairing_auth_epoch".into(), 0.into());
-        info.insert("pairing_policy".into(), POLICY_APP.into());
+        info.insert("pairing_policy".into(), self.policy.name().into());
         info.insert("firmware_version".into(), id.firmware_version.clone().into());
     }
 
@@ -246,7 +286,7 @@ impl Session {
             && !message.get("version").is_some_and(Value::is_boolean);
         if !version_ok
             || message.get("pairing_auth").and_then(Value::as_str) != Some(AUTH_COMMUNITY)
-            || message.get("pairing_policy").and_then(Value::as_str) != Some(POLICY_APP)
+            || message.get("pairing_policy").and_then(Value::as_str) != Some(self.policy.name())
         {
             return Err(ERROR_INVALID_HELLO);
         }
@@ -261,6 +301,7 @@ impl Session {
         let (mobile_nonce_b64, device_nonce_b64) = (b64url_encode(&mobile_nonce), b64url_encode(device_nonce));
         let id = &self.identity;
         let text = transcript(
+            self.policy,
             &id.device_id,
             &id.node_id,
             &id.mac,
@@ -290,7 +331,7 @@ impl Session {
             "firmware_version": id.firmware_version,
             "pairing_auth": AUTH_COMMUNITY,
             "pairing_auth_epoch": 0,
-            "pairing_policy": POLICY_APP,
+            "pairing_policy": self.policy.name(),
             "device_pub": device_pub_b64,
             "device_nonce": device_nonce_b64,
             "transcript_hash": b64url_encode(&transcript_hash),
@@ -337,8 +378,9 @@ impl Session {
         Ok(text)
     }
 
-    /// Confirms the session if the first record is exactly `{"action":"pairing_client_finished"}`.
-    /// Returns the new generation, or 0 (dropping the session) if not.
+    /// Takes the first record, which must be exactly `{"action":"pairing_client_finished"}`. With
+    /// `confirm_app` that confirms the session; with `confirm_press` it waits for the press (send
+    /// `confirm_required`, then `arm`). Returns the new generation, or 0 (dropping the session).
     pub fn handle_client_finished(&mut self, command: &Value, now: u64) -> u32 {
         let ok = command.as_object().is_some_and(|o| o.len() == 1)
             && command.get("action").and_then(Value::as_str) == Some("pairing_client_finished")
@@ -350,9 +392,61 @@ impl Session {
             return 0;
         }
         self.generation = self.generation.wrapping_add(1);
+        match self.policy {
+            Policy::App => {
+                self.state = State::Ready;
+                self.deadline = now + CONFIRMED_TIMEOUT_MS;
+            }
+            Policy::Press => {
+                self.state = State::ConfirmRequired;
+                self.deadline = now + CONFIRM_TIMEOUT_MS;
+            }
+        }
+        self.generation
+    }
+
+    /// `confirm_required` went out: from now on a press confirms, for 60 s
+    /// (link_pairing_arm_confirmation). False if the session moved on.
+    pub fn arm(&mut self, generation: u32, now: u64) -> bool {
+        let ok = self.is_current(generation) && !self.expire(now) && self.state == State::ConfirmRequired;
+        if ok {
+            self.armed_at = Some(now);
+            self.deadline = now + CONFIRM_TIMEOUT_MS;
+        }
+        ok
+    }
+
+    /// A press that went down at `pressed_at`: confirms an armed session if it came after the
+    /// prompt (an order check, no timing). Returns the new generation, or 0.
+    pub fn confirm_press(&mut self, pressed_at: u64, now: u64) -> u32 {
+        let ok = !self.expire(now)
+            && self.state == State::ConfirmRequired
+            && self.armed_at.is_some_and(|armed| pressed_at >= armed);
+        if !ok {
+            return 0;
+        }
+        self.generation = self.generation.wrapping_add(1);
         self.state = State::Ready;
+        self.armed_at = None;
         self.deadline = now + CONFIRMED_TIMEOUT_MS;
         self.generation
+    }
+
+    /// Whether the session waits for a press, and until when.
+    pub fn confirm_deadline(&self) -> Option<u64> {
+        (self.state == State::ConfirmRequired).then_some(self.deadline)
+    }
+
+    /// Once the press wait has run out: the sealed `pairing_confirm_timeout` status (the SDK seals
+    /// it past the deadline too), and the session is dropped. None while it hasn't run out.
+    pub fn take_confirm_timeout(&mut self, now: u64) -> Option<Value> {
+        if self.state != State::ConfirmRequired || now <= self.deadline {
+            return None;
+        }
+        let message = json!({ "type": "status", "status": "pairing_confirm_timeout" }).to_string();
+        let envelope = self.seal(&message);
+        self.reset();
+        envelope
     }
 
     /// Moves a confirmed session into provisioning; returns its generation (0 if not confirmed).
@@ -382,6 +476,10 @@ impl Session {
         if (generation != 0 && generation != self.generation) || self.expire(now) || self.state == State::Idle {
             return None;
         }
+        self.seal(plaintext)
+    }
+
+    fn seal(&mut self, plaintext: &str) -> Option<Value> {
         let key = self.tx_key.as_ref()?;
         let counter = self.tx_counter;
         let aad = record_aad(&self.session_id_b64, FROM_DEVICE, counter);
@@ -414,6 +512,7 @@ impl Session {
 
     fn clear(&mut self) {
         self.state = State::Idle;
+        self.armed_at = None;
         self.deadline = 0;
         self.rx_key = None;
         self.tx_key = None;

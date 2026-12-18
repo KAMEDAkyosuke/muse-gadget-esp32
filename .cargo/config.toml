@@ -16,4 +16,5 @@ build-std = ["alloc", "core"]
 
 [alias]
 chat       = "build --release --bin chat --features chat"
-pair       = "build --release --bin pair --features pair"
+pair-linux = "build --release --bin pair-linux --features pair-linux"
+pair-esp32 = "build --release --bin pair-esp32 --features pair-esp32"

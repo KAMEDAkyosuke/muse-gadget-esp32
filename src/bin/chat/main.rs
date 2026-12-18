@@ -1,6 +1,7 @@
 //! Muse gadget chat test (bare-metal Rust: esp-hal, esp-radio, embassy-net, mbedtls-rs).
 //!
-//! Posts one chat message to Muse from the ESP32-S3 itself. The device-token handling and
+//! Posts one chat message to Muse from the ESP32-S3 itself, as the gadget that pair-esp32 set up
+//! (a PC set up with pair-linux talks to Muse with the SDK's Linux client instead). The device-token handling and
 //! link.register follow the official SDK's ESP32 firmware (`esp32/main/app.c`, `vm_api.c`,
 //! `noise_control.cpp`); the chat request follows `LinkSession.send_chat()`:
 //!   Wi-Fi -> HTTPS GET <api>/fetch_vms (Bearer access token) -> VM id and token
@@ -477,11 +478,11 @@ fn uuid4(trng: &Trng) -> String {
     )
 }
 
-/// The name the pair firmware advertises for this node id (`gadget-1a2b3c` -> `MuseGadget1A2B3C`);
-/// the SDK's ESP32 firmware registers with its BLE name.
+/// The name pair-esp32 advertises for this node id (`gadget-1a2b3c` -> `MuseGadget-1A2B3C`); the
+/// SDK's ESP32 firmware registers with its BLE name.
 fn display_name(node_id: &str) -> String {
     let suffix = node_id.rsplit_once('-').map_or("", |(_, hex)| hex);
-    format!("MuseGadget{}", suffix.to_ascii_uppercase())
+    format!("MuseGadget-{}", suffix.to_ascii_uppercase())
 }
 
 /// link.register on the control stream, so the chat is this device's. The request is the SDK's

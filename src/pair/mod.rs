@@ -1,32 +1,48 @@
 //! Muse Link setup on the ESP32-S3 alone (bare-metal Rust: esp-hal, esp-radio with BLE and Wi-Fi
-//! coexistence, TrouBLE, embassy-net, mbedtls-rs).
+//! coexistence, TrouBLE, embassy-net, mbedtls-rs), shared by the two pair firmwares:
+//!
+//! - `pair-linux` takes the setup the way the SDK's Linux version does (`linux/src/musegadget`):
+//!   a PC's own setup, done through the ESP32 because a Mac can't advertise as the gadget itself.
+//!   Its pairing record is for the SDK's Linux client on the PC (`musegadget run`).
+//! - `pair-esp32` takes it the way the SDK's ESP32 firmware does (`esp32/main`): the setup of the
+//!   gadget, whose tokens the chat firmware then uses on the ESP32.
 //!
 //! The ESP32 is the whole gadget during setup: it advertises, runs the pairing (ECDH, encrypted
 //! records), scans and joins the Wi-Fi the Muse app picks, checks the device token with
-//! `fetch_vms`, and answers `auth_ok`. It follows the official SDK's `ble_setup.py`.
+//! `fetch_vms`, and answers `auth_ok`. It follows the SDK's `ble_setup.py` and `app.c`.
+//!
+//! What differs (`Flavor`):
+//!
+//! | | Linux | ESP32 |
+//! |---|---|---|
+//! | BLE name | `MuseGadgetXXXXXX` | `MuseGadget-XXXXXX` |
+//! | MAC, device_id | the chip's, made locally administered | the Wi-Fi STA MAC as it is |
+//! | Confirmation | `confirm_app`: the app's client-finished record | `confirm_press`: the BOOT button (or `@MG CONFIRM`) after `confirm_required`, within 60 s |
+//! | device_info | `build_sha` "", `network_ready` | `build_sha` (the image's ELF SHA-256, 8 bytes), `wifi_auth` |
+//! | Manufacturer data flags | 0x00 | 0x01 once set up |
+//! | Gap between BLE chunks | 20 ms | 50 ms |
+//!
+//! The node id is `gadget-xxxxxx` either way (the MAC's last three octets).
 //!
 //! The pairing result is not kept on the ESP32 (no NVS): it goes out over USB once, as
-//! `@MG PAIRED <record>`, for the Mac to save where it is told to (tools/esp32_pair.sh). The chat
-//! firmware takes it from there.
+//! `@MG PAIRED <record>`, for the Mac to save where it is told to (tools/esp32_pair.sh).
 //!
 //! USB line protocol (one message per line; only lines starting with `@MG ` count):
 //!   Mac -> ESP32
-//!     @MG PING                       -> @MG PONG <version> <ble name> <node id>
+//!     @MG PING                       -> @MG PONG <version> <linux|esp32> <ble name> <node id>
 //!     @MG SDK_TOKEN <token b64 | ->  SDK token to hand the app with `pairing_confirmed` (RAM only;
 //!                                    `-` clears it)
+//!     @MG CONFIRM                    the press, from the Mac (pair-esp32; the SDK bench builds'
+//!                                    `>pair.confirm`) -> @MG CONFIRM_RESULT <confirmed | not_waiting
+//!                                    | not_confirmed | no_session | not_needed>
 //!   ESP32 -> Mac
-//!     @MG HELLO <version>            booted
+//!     @MG HELLO <version> <flavor>   booted
 //!     @MG READY <ble name> <node id> advertising
 //!     @MG CONN / @MG DISC <reason>   phone connected / disconnected
-//!     @MG STEP <what>                setup progress (no secrets)
+//!     @MG STEP <what>                setup progress (no secrets); `confirm_required` asks for the press
 //!     @MG PAIRED <record json b64>   setup done: the pairing record (holds the device tokens)
 //!     @MG ERR <text>                 error
 //!   and log records as plain lines.
-
-#![no_std]
-#![no_main]
-
-extern crate alloc;
 
 mod protocol;
 
@@ -35,19 +51,22 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either4, select4};
 use embassy_net::{Runner as NetRunner, Stack, StackResources};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_backtrace as _;
+use esp_bootloader_esp_idf::EspAppDesc;
 use esp_hal::Async;
+use esp_hal::gpio::{Input, InputConfig, Pull};
 use esp_hal::clock::CpuClock;
 use esp_hal::rng::{Trng, TrngSource};
 use esp_hal::timer::timg::TimerGroup;
@@ -62,13 +81,16 @@ use muse_gadget_esp32::{line, net, vm};
 use serde_json::{Map, Value, json};
 use trouble_host::prelude::*;
 
-use protocol::{Assembler, Identity, Session};
+use protocol::{Assembler, Identity, Policy, Session};
 
-const VERSION: &str = "4";
-/// What device_info and the transcript name (the official Linux SDK's default).
-const FIRMWARE_VERSION: &str = "0.1.0";
-/// Manufacturer-data flags, as the official Linux SDK sends.
-const MFG_FLAGS: u8 = 0x00;
+const VERSION: &str = "5";
+/// What device_info and the transcript name in the Linux version (the SDK's Linux default).
+const LINUX_FIRMWARE_VERSION: &str = "0.1.0";
+/// Manufacturer data flag: setup is complete (ble_server.c's LINK_ADV_SET_UP).
+const LINK_ADV_SET_UP: u8 = 0x01;
+/// The Wi-Fi kinds the ESP32 version's device_info offers (`wifi_auth`) that `net::join_wifi`
+/// joins: open and WPA/WPA2-Personal, not WPA3 ("sae") or OWE.
+const WIFI_AUTH: &[&str] = &["open", "psk"];
 const CONNECTIONS_MAX: usize = 1;
 const L2CAP_CHANNELS_MAX: usize = 2; // signal + ATT
 const MAX_SCAN_RESULTS: usize = 20;
@@ -82,13 +104,57 @@ const PLAINTEXT_STATUSES: &[&str] = &[
     "error_pairing_decrypt",
 ];
 
-esp_bootloader_esp_idf::esp_app_desc!();
+/// Which of the SDK's setups the firmware takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    /// The SDK's Linux version: a PC's setup, whose record the SDK's Linux client uses.
+    Linux,
+    /// The SDK's ESP32 firmware: the gadget's own setup, whose record the chat firmware uses.
+    Esp32,
+}
+
+impl Flavor {
+    fn name(self) -> &'static str {
+        match self {
+            Flavor::Linux => "linux",
+            Flavor::Esp32 => "esp32",
+        }
+    }
+
+    fn policy(self) -> Policy {
+        match self {
+            Flavor::Linux => Policy::App,
+            Flavor::Esp32 => Policy::Press,
+        }
+    }
+
+    /// The gap between the chunks of one message (ble_server.py; ble_server.c's send_chunked_locked).
+    fn chunk_gap_ms(self) -> u64 {
+        match self {
+            Flavor::Linux => 20,
+            Flavor::Esp32 => 50,
+        }
+    }
+}
 
 /// "<ble name> <node id>", for PONG.
 static IDENTITY: BlockingMutex<CriticalSectionRawMutex, RefCell<String>> = BlockingMutex::new(RefCell::new(String::new()));
 
 static SDK_TOKEN: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<String>>> =
     BlockingMutex::new(RefCell::new(None));
+
+/// The press policy is in use (pair-esp32).
+static PRESS_POLICY: AtomicBool = AtomicBool::new(false);
+/// A phone is connected: presses count only then.
+static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// A confirm press: when it went down (ms since boot), and whether it came over USB.
+struct Press {
+    at: u64,
+    usb: bool,
+}
+
+static PRESSES: Channel<CriticalSectionRawMutex, Press, 2> = Channel::new();
 
 /// Work for the Wi-Fi side, which owns the Wi-Fi controller and does the slow network steps.
 enum NetRequest {
@@ -138,6 +204,18 @@ async fn usb_reader(rx: UsbSerialJtagRx<'static, Async>) {
                 });
                 line::emit(format!("SDK_TOKEN_OK {}", set as u8)).await;
             }
+            "CONFIRM" => {
+                let result = if !PRESS_POLICY.load(Ordering::Relaxed) {
+                    "not_needed"
+                } else if !CONNECTED.load(Ordering::Relaxed) {
+                    "no_session"
+                } else if PRESSES.try_send(Press { at: now_ms(), usb: true }).is_err() {
+                    "not_confirmed"
+                } else {
+                    return; // the session answers
+                };
+                line::emit(format!("CONFIRM_RESULT {result}")).await;
+            }
             _ => line::emit("ERR unknown command".to_string()).await,
         }
     })
@@ -150,6 +228,23 @@ fn valid_sdk_token(token: &str) -> bool {
     body.len() == 43
         && body.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
         && b"AEIMQUYcgkosw048".contains(&body.as_bytes()[42])
+}
+
+/// The BOOT button (GPIO0, low when pressed): each press, at its down edge, while a phone is
+/// connected. The session decides whether it confirms anything.
+#[embassy_executor::task]
+async fn confirm_button(mut button: Input<'static>) {
+    loop {
+        button.wait_for_falling_edge().await;
+        let at = now_ms();
+        if CONNECTED.load(Ordering::Relaxed) {
+            let _ = PRESSES.try_send(Press { at, usb: false });
+        }
+        // Debounce: wait for the release, then let it settle.
+        Timer::after_millis(30).await;
+        button.wait_for_high().await;
+        Timer::after_millis(30).await;
+    }
 }
 
 #[embassy_executor::task]
@@ -203,8 +298,9 @@ async fn net_worker(mut wifi: WifiController<'static>, stack: Stack<'static>, tl
     }
 }
 
-#[esp_rtos::main]
-async fn main(spawner: Spawner) -> ! {
+/// The firmware: `flavor` picks the SDK setup it takes; `app_desc` is the image's descriptor
+/// (its version and ELF SHA-256).
+pub async fn run(spawner: Spawner, flavor: Flavor, app_desc: &'static EspAppDesc) -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: esp_bootloader_esp_idf::RECLAIMED_MEMORY_SIZE);
     esp_alloc::heap_allocator!(size: 176 * 1024);
@@ -224,22 +320,36 @@ async fn main(spawner: Spawner) -> ! {
     let trng = Trng::try_new().unwrap();
     let tls: &'static Tls<'static> = Box::leak(Box::new(Tls::new(Box::leak(Box::new(Trng::try_new().unwrap()))).unwrap()));
 
-    // The gadget's identity, from the chip's MAC: a locally administered address, as the SDK makes.
+    // The gadget's identity, from the chip's MAC. The Linux version makes it locally administered;
+    // the ESP32 firmware takes the Wi-Fi STA MAC as it is (identity.c), which on the ESP32-S3 is
+    // the base MAC.
     let base = esp_hal::efuse::base_mac_address();
     let mut octets = [0u8; 6];
     octets.copy_from_slice(base.as_bytes());
-    octets[0] = (octets[0] & 0xFC) | 0x02;
+    if flavor == Flavor::Linux {
+        octets[0] = (octets[0] & 0xFC) | 0x02;
+    }
     let mac = octets.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
     let suffix = format!("{:02x}{:02x}{:02x}", octets[3], octets[4], octets[5]);
     let node_id = format!("gadget-{suffix}");
-    let name: &'static str = Box::leak(format!("MuseGadget{}", suffix.to_ascii_uppercase()).into_boxed_str());
-    IDENTITY.lock(|cell| *cell.borrow_mut() = format!("{name} {node_id}"));
+    let separator = if flavor == Flavor::Esp32 { "-" } else { "" };
+    let name: &'static str =
+        Box::leak(format!("MuseGadget{separator}{}", suffix.to_ascii_uppercase()).into_boxed_str());
+    IDENTITY.lock(|cell| *cell.borrow_mut() = format!("{} {name} {node_id}", flavor.name()));
+    PRESS_POLICY.store(flavor.policy() == Policy::Press, Ordering::Relaxed);
     let identity = Identity {
         node_id: node_id.clone(),
         device_id: format!("hatch-link:{mac}"),
         mac,
-        firmware_version: FIRMWARE_VERSION.to_string(),
+        firmware_version: match flavor {
+            Flavor::Linux => LINUX_FIRMWARE_VERSION.to_string(),
+            Flavor::Esp32 => app_desc.version().to_string(),
+        },
     };
+    if flavor == Flavor::Esp32 {
+        let button = Input::new(peripherals.GPIO0, InputConfig::default().with_pull(Pull::Up));
+        spawner.spawn(confirm_button(button).unwrap());
+    }
 
     // Wi-Fi (station) and its network stack.
     let wifi = WifiController::new(peripherals.WIFI, Default::default()).unwrap();
@@ -261,11 +371,14 @@ async fn main(spawner: Spawner) -> ! {
     let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig { name, appearance: &appearance::UNKNOWN }))
         .unwrap();
 
-    line::emit(format!("HELLO {VERSION}")).await;
+    line::emit(format!("HELLO {VERSION} {}", flavor.name())).await;
     info!("free heap: {}", esp_alloc::HEAP.free());
 
     let mut setup = Setup {
-        session: Session::new(identity),
+        flavor,
+        build_sha: app_desc.app_elf_sha256()[..8].iter().map(|b| format!("{b:02x}")).collect(),
+        set_up: false,
+        session: Session::new(identity, flavor.policy()),
         assembler: Assembler::default(),
         plaintext_blocked: false,
         provisioning: false,
@@ -276,7 +389,9 @@ async fn main(spawner: Spawner) -> ! {
 
     join(ble_task(runner), async {
         loop {
-            let (adv_data, adv_len, scan_data, scan_len) = advertisement(name, MFG_FLAGS);
+            // The Linux version sends 0x00; the ESP32 firmware 0x01 once it is set up (here: in this boot).
+            let flags = if flavor == Flavor::Esp32 && setup.set_up { LINK_ADV_SET_UP } else { 0x00 };
+            let (adv_data, adv_len, scan_data, scan_len) = advertisement(name, flags);
             let advertiser = match peripheral
                 .advertise(
                     &Default::default(),
@@ -361,6 +476,11 @@ enum Out {
 
 /// The BLE setup commands (SetupController in the official SDK's ble_setup.py).
 struct Setup {
+    flavor: Flavor,
+    /// device_info's `build_sha` in the ESP32 version: 16 hex digits.
+    build_sha: String,
+    /// A setup finished in this boot (the ESP32 version's advertisement flag).
+    set_up: bool,
     session: Session,
     assembler: Assembler,
     plaintext_blocked: bool,
@@ -373,10 +493,20 @@ struct Setup {
 impl Setup {
     async fn serve<P: PacketPool>(&mut self, server: &Server<'_>, conn: &GattConnection<'_, '_, P>) {
         let rx_handle = server.setup.rx.handle;
+        while PRESSES.try_receive().is_ok() {} // from before this connection
+        CONNECTED.store(true, Ordering::Relaxed);
         let reason = loop {
-            let outs = match select(conn.next(), NET_REPLIES.receive()).await {
-                Either::First(GattConnectionEvent::Disconnected { reason }) => break reason,
-                Either::First(GattConnectionEvent::Gatt { event }) => {
+            // The press wait's end, if a session waits for one.
+            let deadline = self.session.confirm_deadline();
+            let timeout = async {
+                match deadline {
+                    Some(ms) => Timer::at(Instant::from_millis(ms + 1)).await,
+                    None => core::future::pending::<()>().await,
+                }
+            };
+            let outs = match select4(conn.next(), NET_REPLIES.receive(), PRESSES.receive(), timeout).await {
+                Either4::First(GattConnectionEvent::Disconnected { reason }) => break reason,
+                Either4::First(GattConnectionEvent::Gatt { event }) => {
                     let mut outs = Vec::new();
                     if let GattEvent::Write(write) = &event
                         && write.handle() == rx_handle
@@ -392,16 +522,31 @@ impl Setup {
                     }
                     outs
                 }
-                Either::First(_) => continue,
-                Either::Second(reply) => {
+                Either4::First(_) => continue,
+                Either4::Second(reply) => {
                     let mut outs = Vec::new();
                     self.handle_net_reply(reply, &mut outs).await;
+                    outs
+                }
+                Either4::Third(press) => {
+                    let mut outs = Vec::new();
+                    self.handle_press(press, &mut outs).await;
+                    outs
+                }
+                Either4::Fourth(()) => {
+                    let mut outs = Vec::new();
+                    if let Some(envelope) = self.session.take_confirm_timeout(now_ms()) {
+                        info!("no press within the confirm timeout");
+                        step("confirm_timeout");
+                        outs.push(Out::Send(envelope.to_string()));
+                        outs.push(Out::Disconnect(300));
+                    }
                     outs
                 }
             };
             for out in outs {
                 match out {
-                    Out::Send(text) => send(server, conn, text.as_bytes()).await,
+                    Out::Send(text) => send(server, conn, text.as_bytes(), self.flavor.chunk_gap_ms()).await,
                     Out::Raw(data) => notify(server, conn, &data).await,
                     Out::Disconnect(ms) => {
                         Timer::after_millis(ms).await;
@@ -410,6 +555,7 @@ impl Setup {
                 }
             }
         };
+        CONNECTED.store(false, Ordering::Relaxed);
         info!("BLE client disconnected ({reason:?}); clearing pairing session");
         line::emit(format!("DISC {reason:?}")).await;
         self.assembler.reset();
@@ -461,9 +607,22 @@ impl Setup {
                 outs.push(Out::Disconnect(300));
                 return;
             }
-            info!("pairing confirmed (app consent)");
-            step("confirmed");
-            self.status("pairing_confirmed", generation, outs);
+            match self.session.policy {
+                Policy::App => {
+                    info!("pairing confirmed (app consent)");
+                    step("confirmed");
+                    self.status("pairing_confirmed", generation, outs);
+                }
+                Policy::Press => {
+                    // The prompt goes out before the press counts (app.c's on_pairing_client_finished):
+                    // only a press after it confirms.
+                    self.status("confirm_required", generation, outs);
+                    if self.session.arm(generation, now_ms()) {
+                        info!("waiting for the confirm press (BOOT button)");
+                        step("confirm_required");
+                    }
+                }
+            }
         } else if decrypted && sensitive && !self.session.confirmed(now) {
             self.status("error_pairing_confirm_required", 0, outs);
         } else if decrypted && action == "wifi_scan" {
@@ -479,14 +638,42 @@ impl Setup {
         }
     }
 
+    /// A press (the BOOT button or `@MG CONFIRM`): confirms a session waiting for one.
+    async fn handle_press(&mut self, press: Press, outs: &mut Vec<Out>) {
+        let waiting = self.session.confirm_deadline().is_some();
+        let generation = self.session.confirm_press(press.at, now_ms());
+        let result = if generation != 0 {
+            info!("pairing confirmed (press{})", if press.usb { " over USB" } else { "" });
+            step("confirmed");
+            self.status("pairing_confirmed", generation, outs);
+            "confirmed"
+        } else if waiting {
+            "not_confirmed" // not armed yet, or the press began before the prompt
+        } else {
+            "not_waiting"
+        };
+        if press.usb {
+            line::emit(format!("CONFIRM_RESULT {result}")).await;
+        }
+    }
+
     fn device_info(&self) -> Value {
         let mut info = Map::new();
         info.insert("type".into(), "device_info".into());
         info.insert("node_id".into(), self.session.identity.node_id.clone().into());
-        info.insert("version".into(), FIRMWARE_VERSION.into());
+        info.insert("version".into(), self.session.identity.firmware_version.clone().into());
         self.session.device_info(&mut info);
-        info.insert("build_sha".into(), "".into());
-        info.insert("network_ready".into(), self.stack.config_v4().is_some().into());
+        match self.flavor {
+            Flavor::Linux => {
+                info.insert("build_sha".into(), "".into());
+                info.insert("network_ready".into(), self.stack.config_v4().is_some().into());
+            }
+            Flavor::Esp32 => {
+                // As app.c's on_get_device_info and link_pairing_add_device_info.
+                info.insert("wifi_auth".into(), WIFI_AUTH.iter().map(|&kind| Value::from(kind)).collect());
+                info.insert("build_sha".into(), self.build_sha.clone().into());
+            }
+        }
         Value::Object(info)
     }
 
@@ -584,6 +771,7 @@ impl Setup {
                 match pending {
                     Some(pending) if self.session.is_provisioning(generation, now) => {
                         self.report(&pending).await;
+                        self.set_up = true;
                         info!("setup complete (VM {vm_id})");
                         step("auth_ok");
                         self.status("auth_ok", generation, outs);
@@ -615,6 +803,11 @@ impl Setup {
         });
         if !p.preferred_vm_id.is_empty() {
             record["preferred_vm_id"] = p.preferred_vm_id.clone().into();
+        }
+        // Not in the SDK's record: which setup made it, so the chat firmware takes only the
+        // gadget's own (the Linux version's record stays exactly the SDK's).
+        if self.flavor == Flavor::Esp32 {
+            record["pairing_flow"] = "esp32".into();
         }
         let mut text = record.to_string();
         let encoded = BASE64.encode(text.as_bytes());
@@ -662,8 +855,8 @@ fn api_host(api_url_v2: &str) -> &'static str {
     vm::API_HOSTS.iter().find(|&&h| Some(h) == host).copied().unwrap_or(vm::API_HOSTS[0])
 }
 
-/// Sends one message as notifications that fit the ATT MTU.
-async fn send<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>, data: &[u8]) {
+/// Sends one message as notifications that fit the ATT MTU, `gap_ms` apart.
+async fn send<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>, data: &[u8], gap_ms: u64) {
     let mtu = conn.raw().att_mtu() as usize;
     let Some(packets) = protocol::encode_chunks(data, mtu) else {
         warn!("message too large to send ({} bytes)", data.len());
@@ -671,7 +864,7 @@ async fn send<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, 
     };
     for (i, packet) in packets.iter().enumerate() {
         if i > 0 {
-            Timer::after_millis(20).await;
+            Timer::after_millis(gap_ms).await;
         }
         notify(server, conn, packet).await;
     }
